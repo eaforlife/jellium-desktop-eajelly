@@ -4,49 +4,57 @@
 //! resolved events into the application's input callbacks; popup contents
 //! register their own adapter on the same queue.
 
-use crate::popup_protocol::{PopupCommand, Popups};
+use crate::popup_protocol::{PopupCommand, PopupPaintError, Popups};
 use crate::protocol::{InputTarget, SeatInput, SurfacePoint};
-use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, LoopHandle, LoopSignal, ping::PingSource};
-use calloop_wayland_source::WaylandSource;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use nix::sys::socket::{MsgFlags, recv};
 use parking_lot::Mutex;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::xdg::XdgShell;
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
+use std::io::ErrorKind;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::error::GlobalError;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{
-    KeyEvent, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers, RepeatInfo,
+    KeyEvent, KeyboardError, KeyboardHandler, Keymap, Keysym, Modifiers, RawModifiers, RepeatInfo,
 };
 use smithay_client_toolkit::seat::pointer::{
-    PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+    PointerEvent, PointerEventKind, PointerHandler, PointerThemeError, ThemeSpec, ThemedPointer,
 };
 use smithay_client_toolkit::seat::touch::TouchHandler;
-use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
-use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::seat::{Capability, SeatError, SeatHandler, SeatState};
+use smithay_client_toolkit::shm::{CreatePoolError, Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
-use wayland_backend::client::Backend;
+use wayland_backend::client::{Backend, WaylandError};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle};
 use xkbcommon::xkb;
 
 use jfn_input::buttons::{BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_SIDE};
-use jfn_input::{HistoryDirection, PointerFocus, TouchPhase};
-use jfn_platform_abi::WindowPoint;
+use jfn_input::{HistoryDirection, PointerFocus, Router, TouchPhase};
 use jfn_platform_abi::event_flags::{
     EVENTFLAG_ALT_DOWN, EVENTFLAG_CONTROL_DOWN, EVENTFLAG_SHIFT_DOWN,
 };
+use jfn_platform_abi::{DetachError, WindowPoint};
 
 use crate::runtime::WlRuntime;
+use crate::selection::SelectionError;
+use crate::wl_state::{InitError, bind_error};
+use jfn_linux_util::input::{Compose, ComposeError};
 use jfn_platform_abi::cursor::CursorShape;
 
 /// Input serials published for requests from application callbacks.
@@ -62,7 +70,7 @@ pub struct SeatShared {
 }
 
 impl SeatShared {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             last_button_serial: AtomicU32::new(0),
             last_input_serial: AtomicU32::new(0),
@@ -78,45 +86,61 @@ impl SeatShared {
     }
 }
 
-pub type MouseMoveFn = fn(focus: &mut PointerFocus, p: WindowPoint, mods: u32);
-pub type MouseLeaveFn = fn(focus: &mut PointerFocus, p: WindowPoint, mods: u32);
-pub type MouseButtonFn = fn(button: u32, pressed: c_int, p: WindowPoint, mods: u32);
-pub type PointerCancelFn = fn();
-pub type ScrollFn = fn(p: WindowPoint, dx: i32, dy: i32, mods: u32);
-pub type HistoryNavFn = fn(direction: HistoryDirection);
-pub type KbFocusFn = fn(gained: c_int);
-pub type KeyFn = fn(keysym: u32, native_code: u32, mods: u32, pressed: c_int);
-pub type CharFn = fn(codepoint: u32, mods: u32, native_code: u32);
-pub type TouchFn = fn(id: i32, phase: TouchPhase, p: WindowPoint, mods: u32);
-
-#[derive(Clone, Copy)]
-pub struct Callbacks {
-    pub mouse_move: Option<MouseMoveFn>,
-    pub mouse_leave: Option<MouseLeaveFn>,
-    pub mouse_button: Option<MouseButtonFn>,
-    pub pointer_cancel: Option<PointerCancelFn>,
-    pub scroll: Option<ScrollFn>,
-    pub history_nav: Option<HistoryNavFn>,
-    pub kb_focus: Option<KbFocusFn>,
-    pub key: Option<KeyFn>,
-    pub char_: Option<CharFn>,
-    pub touch: Option<TouchFn>,
-}
-
-unsafe impl Send for Callbacks {}
-unsafe impl Sync for Callbacks {}
-
 // Safety: State is only ever accessed from the input thread after the
 // worker is spawned. xkbcommon's raw pointers are not Send by default; this
 // crate restricts them to the worker thread by construction.
 unsafe impl Send for State {}
 
-pub(crate) struct State {
+/// The armed key-repeat timer: the key it repeats, when it next fires, and the
+/// period it re-arms with.
+#[derive(Debug, thiserror::Error)]
+pub enum InputError {
+    #[error(transparent)]
+    Globals(#[from] InitError),
+    #[error("the compositor advertises no seat")]
+    NoSeat,
+    #[error("the root window does not exist yet")]
+    RootMissing,
+    #[error("the input thread is already running")]
+    AlreadyStarted,
+    #[error("thread or pipe: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("popup shm pool: {0}")]
+    PopupPool(#[from] CreatePoolError),
+    #[error("menu popup: {0}")]
+    Popup(#[from] GlobalError),
+    #[error("menu popup frame: {0}")]
+    PopupFrame(#[from] PopupPaintError),
+    #[error(transparent)]
+    Compose(#[from] ComposeError),
+    #[error("display connection: {0}")]
+    Connection(#[from] WaylandError),
+    #[error("event dispatch: {0}")]
+    Dispatch(#[from] DispatchError),
+    #[error("seat: {0}")]
+    Seat(#[from] SeatError),
+    #[error("keyboard: {0}")]
+    Keyboard(#[from] KeyboardError),
+    #[error("the compositor's keymap does not compile")]
+    Keymap,
+    #[error("cursor: {0}")]
+    Cursor(#[from] PointerThemeError),
+    #[error("selection: {0}")]
+    Selection(#[from] SelectionError),
+}
+
+struct KeyRepeat {
+    key: KeyEvent,
+    deadline: Instant,
+    period: Duration,
+}
+
+pub struct State {
     pub(crate) rt: &'static WlRuntime,
-    cb: Callbacks,
-    registry_state: RegistryState,
-    seat_state: SeatState,
-    output_state: OutputState,
+    router: Arc<Router>,
+    registry: RegistryState,
+    seats: SeatState,
+    outputs: OutputState,
     pub(crate) compositor: CompositorState,
     shm: Shm,
     pointer: Option<ThemedPointer>,
@@ -127,7 +151,7 @@ pub(crate) struct State {
     pub(crate) seat: wl_seat::WlSeat,
     pub(crate) popups: Popups,
     pub(crate) protocol: SeatInput,
-    popup_commands: Receiver<PopupCommand>,
+    popup_commands: UnboundedReceiver<PopupCommand>,
     pointer_serial: u32,
 
     // Scroll accumulation across a single pointer frame.
@@ -142,21 +166,22 @@ pub(crate) struct State {
     modifiers: u32,
 
     // Latest desired cursor (re-applied on pointer enter).
-    cursor_type: Arc<AtomicU32>,
+    cursor: watch::Receiver<CursorShape>,
 
+    /// Set by [`InputThread::shutdown`]; the loop ends on the wake after it.
     stop: Arc<AtomicBool>,
-    signal: Option<LoopSignal>,
-    pub(crate) loop_handle: Option<LoopHandle<'static, State>>,
-    /// Bumped by every arm/disarm; a timer whose generation is stale drops
-    /// itself instead of firing, so no source is ever removed mid-dispatch.
+    /// Bumped by every arm/disarm; a firing that finds the generation changed
+    /// under it leaves the timer as the arm/disarm set it instead of re-arming.
     repeat_generation: u64,
     repeat_rate: i32,
     repeat_delay: i32,
-    repeat_key: Option<KeyEvent>,
+    /// The loop sleeps until its deadline; `None` is a disarmed timer.
+    repeat: Option<KeyRepeat>,
     /// The last key press, so a `Repeated` event carrying no UTF-8 can stand
     /// for the text the press carried.
     pressed_key: Option<KeyEvent>,
     pub(crate) selection: crate::selection::SelectionState,
+    handled: Result<(), InputError>,
 }
 
 impl State {
@@ -166,20 +191,28 @@ impl State {
             .is_some_and(|km| km.key_repeats((raw_code + 8).into()))
     }
 
-    fn apply_cursor(&mut self, conn: &Connection) {
-        let cef = CursorShape::from_cef(self.cursor_type.load(Ordering::Relaxed) as i32)
-            .unwrap_or(CursorShape::Pointer);
+    pub(crate) fn failed(&mut self, error: impl Into<InputError>) {
+        if self.handled.is_ok() {
+            self.handled = Err(error.into());
+        }
+    }
+
+    fn apply_cursor(&self, conn: &Connection) {
+        let shape = *self.cursor.borrow();
         let Some(pointer) = &self.pointer else { return };
         // set_cursor/hide_cursor reuse the pointer's last enter serial, so they
         // are a protocol error until the pointer has entered one of our surfaces.
         if self.pointer_serial == 0 {
             return;
         }
-        let _ = if cef == CursorShape::None {
+        let applied = if shape == CursorShape::None {
             pointer.hide_cursor()
         } else {
-            pointer.set_cursor(conn, jfn_linux_util::cursor::icon_for(cef))
+            pointer.set_cursor(conn, jfn_linux_util::cursor::icon_for(shape))
         };
+        if let Err(e) = applied {
+            tracing::error!("cursor: {e}");
+        }
     }
 
     fn arm_repeat(&mut self, key: KeyEvent) {
@@ -188,37 +221,35 @@ impl State {
             return;
         }
         self.disarm_repeat();
-        self.repeat_key = Some(key);
-        let generation = self.repeat_generation;
         // A zero delay would fire the first repeat in the same breath as the
         // press, so a reported delay/rate of 0 must not reach 0ms.
-        let period = Duration::from_millis(u64::from((1000u32 / self.repeat_rate as u32).max(1)));
+        let period = Duration::from_millis(u64::from(
+            (1000u32 / self.repeat_rate.cast_unsigned()).max(1),
+        ));
         let delay = Duration::from_millis(self.repeat_delay.max(1) as u64);
-        let Some(handle) = self.loop_handle.clone() else {
-            return;
-        };
-        let inserted = handle.insert_source(
-            Timer::from_duration(delay),
-            move |_, (), state: &mut State| {
-                if state.repeat_generation != generation {
-                    return TimeoutAction::Drop;
-                }
-                state.fire_key_repeat();
-                if state.repeat_generation != generation {
-                    return TimeoutAction::Drop;
-                }
-                TimeoutAction::ToDuration(period)
-            },
-        );
-        if let Err(e) = inserted {
-            tracing::error!(target: "Main", "input: repeat timer: {e}");
-            self.repeat_key = None;
-        }
+        self.repeat = Some(KeyRepeat {
+            key,
+            deadline: Instant::now() + delay,
+            period,
+        });
     }
 
     fn disarm_repeat(&mut self) {
-        self.repeat_key = None;
+        self.repeat = None;
         self.repeat_generation = self.repeat_generation.wrapping_add(1);
+    }
+
+    /// The repeat deadline passed: sends the repeat and re-arms one period
+    /// from now, unless sending it armed or disarmed the timer.
+    fn repeat_due(&mut self) {
+        let generation = self.repeat_generation;
+        self.fire_key_repeat();
+        if self.repeat_generation != generation {
+            return;
+        }
+        if let Some(repeat) = self.repeat.as_mut() {
+            repeat.deadline = Instant::now() + repeat.period;
+        }
     }
 
     fn send_key(&mut self, event: &KeyEvent, pressed: bool) {
@@ -245,7 +276,7 @@ impl State {
     }
 
     fn fire_key_repeat(&mut self) {
-        let Some(event) = self.repeat_key.clone() else {
+        let Some(event) = self.repeat.as_ref().map(|repeat| repeat.key.clone()) else {
             return;
         };
         self.send_key(&event, true);
@@ -254,14 +285,14 @@ impl State {
 
 impl ProvidesRegistryState for State {
     fn registry(&mut self) -> &mut RegistryState {
-        &mut self.registry_state
+        &mut self.registry
     }
     registry_handlers![SeatState, OutputState];
 }
 
 impl SeatHandler for State {
     fn seat_state(&mut self) -> &mut SeatState {
-        &mut self.seat_state
+        &mut self.seats
     }
 
     fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
@@ -279,28 +310,27 @@ impl SeatHandler for State {
         match capability {
             Capability::Pointer if self.pointer.is_none() => {
                 let cursor_surface = self.compositor.create_surface(qh);
-                self.pointer = self
-                    .seat_state
-                    .get_pointer_with_theme::<_, ()>(
-                        qh,
-                        &seat,
-                        self.shm.wl_shm(),
-                        cursor_surface,
-                        ThemeSpec::default(),
-                    )
-                    .inspect_err(|e| tracing::error!(target: "Main", "input: themed pointer: {e}"))
-                    .ok();
+                match self.seats.get_pointer_with_theme::<_, ()>(
+                    qh,
+                    &seat,
+                    self.shm.wl_shm(),
+                    cursor_surface,
+                    ThemeSpec::default(),
+                ) {
+                    Ok(pointer) => self.pointer = Some(pointer),
+                    Err(e) => self.failed(e),
+                }
             }
             Capability::Keyboard if self.keyboard.is_none() => {
-                self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
+                match self.seats.get_keyboard(qh, &seat, None) {
+                    Ok(keyboard) => self.keyboard = Some(keyboard),
+                    Err(e) => self.failed(e),
+                }
             }
-            Capability::Touch if self.touch.is_none() => {
-                self.touch = self
-                    .seat_state
-                    .get_touch(qh, &seat)
-                    .inspect_err(|e| tracing::error!(target: "Main", "input: touch: {e}"))
-                    .ok();
-            }
+            Capability::Touch if self.touch.is_none() => match self.seats.get_touch(qh, &seat) {
+                Ok(touch) => self.touch = Some(touch),
+                Err(e) => self.failed(e),
+            },
             _ => {}
         }
     }
@@ -360,7 +390,7 @@ impl SeatHandler for State {
 
 impl OutputHandler for State {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        &mut self.outputs
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -523,8 +553,8 @@ impl State {
             dy = scaled_y as i32;
             // Carry the sub-step remainder into the next frame; zeroing it
             // rounds slow continuous scrolling away to nothing.
-            self.scroll_dx = -(scaled_x - dx as f64) / 12.0;
-            self.scroll_dy = -(scaled_y - dy as f64) / 12.0;
+            self.scroll_dx = -(scaled_x - f64::from(dx)) / 12.0;
+            self.scroll_dy = -(scaled_y - f64::from(dy)) / 12.0;
         } else {
             self.scroll_dx = 0.0;
             self.scroll_dy = 0.0;
@@ -686,7 +716,7 @@ impl KeyboardHandler for State {
         _: u32,
         event: KeyEvent,
     ) {
-        let armed = self.repeat_key.as_ref().map(|e| e.raw_code);
+        let armed = self.repeat.as_ref().map(|repeat| repeat.key.raw_code);
         self.send_key(&event, false);
         if armed == Some(event.raw_code) {
             self.disarm_repeat();
@@ -737,8 +767,8 @@ impl KeyboardHandler for State {
     ) {
         match info {
             RepeatInfo::Repeat { rate, delay } => {
-                self.repeat_rate = rate.get() as i32;
-                self.repeat_delay = delay as i32;
+                self.repeat_rate = rate.get().cast_signed();
+                self.repeat_delay = delay.cast_signed();
             }
             RepeatInfo::Disable => {
                 self.repeat_rate = 0;
@@ -760,6 +790,9 @@ impl KeyboardHandler for State {
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         );
+        if self.xkb_kmap.is_none() {
+            self.failed(InputError::Keymap);
+        }
     }
 }
 
@@ -771,7 +804,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         _: &mut Self,
         _: &wl_surface::WlSurface,
         _: wl_surface::Event,
-        _: &(),
+        (): &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -779,121 +812,188 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
 }
 
 pub struct InputThread {
-    cursor_type: Arc<AtomicU32>,
+    cursor: watch::Sender<CursorShape>,
     stop: Arc<AtomicBool>,
-    ping: calloop::ping::Ping,
-    worker: Mutex<Option<JoinHandle<()>>>,
-    popup_commands: Sender<PopupCommand>,
+    wake: Arc<Notify>,
+    worker: Mutex<Option<JoinHandle<Result<(), InputError>>>>,
+    popup_commands: UnboundedSender<PopupCommand>,
+}
+
+/// Dispatches what the queue holds, serving the popup commands each batch
+/// produced, until a pass finds the queue empty.
+fn dispatch_queued(queue: &mut EventQueue<State>, state: &mut State) -> Result<(), InputError> {
+    loop {
+        let dispatched = queue.dispatch_pending(state);
+        state.drain_popup_commands();
+        let dispatched = dispatched?;
+        std::mem::replace(&mut state.handled, Ok(()))?;
+        if dispatched == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Resolves when the armed key-repeat timer is due; never while it is disarmed.
+async fn repeat_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Peeks one byte of the display socket without blocking.
+pub fn socket_pending(fd: &OwnedFd) -> std::io::Result<usize> {
+    let mut probe = [0u8; 1];
+    recv(
+        fd.as_raw_fd(),
+        &mut probe,
+        MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+    )
+    .map_err(std::io::Error::from)
 }
 
 // The display fd is shared with other readers; a blocking dispatch here would
-// deadlock them, so the queue is driven through `WaylandSource`.
+// deadlock them, so the loop holds a read guard only while it waits and reads
+// only once the socket is readable. The guard is dropped before any other
+// wake is handled.
+async fn input_loop(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    socket: &AsyncFd<OwnedFd>,
+    wake: &Notify,
+) -> Result<(), InputError> {
+    let rt = state.rt;
+    let selections = rt.selections();
+    let qh = queue.handle();
+    loop {
+        std::mem::replace(&mut state.handled, Ok(()))?;
+        // WouldBlock means the compositor is behind on our requests; the next
+        // turn flushes again.
+        match queue.flush() {
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+            flushed => flushed?,
+        }
+        // No guard means events are already queued: dispatch before waiting.
+        let Some(guard) = queue.prepare_read() else {
+            dispatch_queued(queue, state)?;
+            continue;
+        };
+        let repeat_at = state.repeat.as_ref().map(|repeat| repeat.deadline);
+        tokio::select! {
+            ready = socket.readable() => {
+                let mut ready = ready?;
+                match guard.read() {
+                    Ok(_) => {}
+                    // Another reader of the shared display got there first.
+                    Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
+                }
+                // tokio reports readiness once per arrival, and the read above
+                // may leave bytes behind or find them taken by another reader.
+                // Readiness is cleared only once the socket is seen empty.
+                if let Ok(Err(e)) = ready.try_io(|socket| socket_pending(socket.get_ref())) {
+                    return Err(e.into());
+                }
+                dispatch_queued(queue, state)?;
+            }
+            () = wake.notified() => {
+                drop(guard);
+                state.drain_popup_commands();
+                state.apply_cursor(conn);
+                if state.stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+            () = selections.woken() => {
+                drop(guard);
+                state.serve_selections(&qh)?;
+            }
+            ready = state.selection.pipe_ready() => {
+                drop(guard);
+                state.serve_pipe(ready)?;
+            }
+            () = repeat_deadline(repeat_at) => {
+                drop(guard);
+                state.repeat_due();
+            }
+        }
+    }
+}
+
 fn run_input_loop(
-    conn: Connection,
-    queue: wayland_client::EventQueue<State>,
+    conn: &Connection,
+    mut queue: EventQueue<State>,
     mut state: State,
-    wake: PingSource,
-) {
-    let mut event_loop = match EventLoop::<State>::try_new() {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(target: "Main", "input: event loop: {e}");
-            return;
-        }
+    wake: &Arc<Notify>,
+) -> Result<(), InputError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    let socket = {
+        let _context = runtime.enter();
+        conn.as_fd().try_clone_to_owned().and_then(|fd| {
+            // SAFETY: the registration owns the dup, so the fd stays open,
+            // and the same one, until the registration drops.
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+                .map_err(std::io::Error::from)
+        })?
     };
-    let handle = event_loop.handle();
-    state.signal = Some(event_loop.get_signal());
-    state.loop_handle = Some(handle.clone());
-
-    if let Some(source) = state.rt.selections().take_source() {
-        let qh = queue.handle();
-        if let Err(e) = handle.insert_source(source, move |(), (), state: &mut State| {
-            state.serve_selections(&qh);
-        }) {
-            tracing::error!(target: "Main", "input: selection source: {e}");
-        }
-    }
-
-    let wake_conn = conn.clone();
-    let stop = state.stop.clone();
-    if let Err(e) = handle.insert_source(wake, move |(), (), state: &mut State| {
-        state.drain_popup_commands();
-        state.apply_cursor(&wake_conn);
-        let _ = wake_conn.flush();
-        if stop.load(Ordering::Relaxed)
-            && let Some(signal) = &state.signal
-        {
-            signal.stop();
-        }
-    }) {
-        tracing::error!(target: "Main", "input: wake source: {e}");
-        return;
-    }
-    if let Err(e) = handle.insert_source(
-        WaylandSource::new(conn, queue),
-        |_, queue, state: &mut State| {
-            let result = queue.dispatch_pending(state);
-            state.drain_popup_commands();
-            result
-        },
-    ) {
-        tracing::error!(target: "Main", "input: wayland source: {e}");
-        return;
-    }
-    if let Err(e) = event_loop.run(None, &mut state, |_| {}) {
-        tracing::error!(target: "Main", "input: event loop: {e}");
-    }
+    let looped = runtime.block_on(input_loop(conn, &mut queue, &mut state, &socket, wake));
     state.protocol.cancel_pointer();
     state.protocol.cancel_keyboard(state.modifiers);
     state.protocol.cancel_touch(state.modifiers);
     state.drain_selection_reads();
+    // The pipes `state` still holds are registered with `runtime`, so they go
+    // first.
+    drop(state);
+    drop(socket);
+    looped
 }
 
-fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Option<InputThread> {
+pub fn init(rt: &'static WlRuntime, display: *mut c_void) -> Result<InputThread, InputError> {
     if display.is_null() {
-        return None;
+        return Err(InitError::NullDisplay.into());
     }
-    let (ping, wake) = calloop::ping::make_ping()
-        .inspect_err(|e| tracing::error!(target: "Main", "input: ping: {e}"))
-        .ok()?;
-    let backend = unsafe { Backend::from_foreign_display(display as *mut _) };
+    let wake = Arc::new(Notify::new());
+    let backend = unsafe { Backend::from_foreign_display(display.cast()) };
     let conn = Connection::from_backend(backend);
-    let (globals, queue) = registry_queue_init::<State>(&conn).ok()?;
+    let (globals, queue) = registry_queue_init::<State>(&conn).map_err(InitError::from)?;
     let qh = queue.handle();
 
     let seat_state = SeatState::new(&globals, &qh);
-    let seat = seat_state.seats().next()?;
+    let seat = seat_state.seats().next().ok_or(InputError::NoSeat)?;
     let output_state = OutputState::new(&globals, &qh);
-    let compositor = CompositorState::bind(&globals, &qh)
-        .inspect_err(|e| tracing::error!(target: "Main", "input: wl_compositor: {e}"))
-        .ok()?;
-    let shm = Shm::bind(&globals, &qh)
-        .inspect_err(|e| tracing::error!(target: "Main", "input: wl_shm: {e}"))
-        .ok()?;
+    let compositor = CompositorState::bind(&globals, &qh).map_err(bind_error("wl_compositor"))?;
+    let shm = Shm::bind(&globals, &qh).map_err(bind_error("wl_shm"))?;
 
-    let cursor_type = Arc::new(AtomicU32::new(CursorShape::Pointer.as_raw() as u32));
+    let (cursor, cursor_rx) = watch::channel(CursorShape::Pointer);
     let stop = Arc::new(AtomicBool::new(false));
-    let (popup_tx, popup_commands) = unbounded();
-    let xdg_shell = XdgShell::bind(&globals, &qh).ok()?;
-    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ()).ok()?;
-    let pool = smithay_client_toolkit::shm::slot::SlotPool::new(4 * 1024 * 1024, &shm).ok();
+    let (popup_tx, popup_commands) = unbounded_channel();
+    let xdg_shell = XdgShell::bind(&globals, &qh).map_err(bind_error("xdg_wm_base"))?;
+    let viewporter: WpViewporter = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(bind_error("wp_viewporter"))?;
+    let pool = smithay_client_toolkit::shm::slot::SlotPool::new(4 * 1024 * 1024, &shm)?;
     let mut protocol = SeatInput::default();
-    let window = rt.root().window()?;
+    let window = rt.root().window().ok_or(InputError::RootMissing)?;
     protocol.register(
         window.wl_surface().clone(),
         Arc::new(ContentInput {
-            cb,
+            router: Arc::clone(rt.router()),
             root: std::sync::OnceLock::new(),
             focus: Mutex::new(PointerFocus::new()),
+            compose: Mutex::new(Compose::for_locale()?),
         }),
     );
 
     let state = State {
         rt,
-        cb,
-        registry_state: RegistryState::new(&globals),
-        seat_state,
-        output_state,
+        router: Arc::clone(rt.router()),
+        registry: RegistryState::new(&globals),
+        seats: seat_state,
+        outputs: output_state,
         compositor,
         shm,
         pointer: None,
@@ -913,64 +1013,62 @@ fn init_impl(rt: &'static WlRuntime, display: *mut c_void, cb: Callbacks) -> Opt
         xkb_ctx: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
         xkb_kmap: None,
         modifiers: 0,
-        cursor_type: cursor_type.clone(),
+        cursor: cursor_rx,
         stop: stop.clone(),
-        signal: None,
-        loop_handle: None,
         repeat_generation: 0,
         repeat_rate: 0,
         repeat_delay: 0,
-        repeat_key: None,
+        repeat: None,
         pressed_key: None,
-        selection: crate::selection::SelectionState::bind(rt.selections(), &globals, &qh, &seat),
+        selection: crate::selection::SelectionState::bind(rt.selections(), &globals, &qh, &seat)?,
+        handled: Ok(()),
     };
 
-    let worker = thread::spawn(move || run_input_loop(conn, queue, state, wake));
-    Some(InputThread {
-        cursor_type,
+    let loop_wake = wake.clone();
+    let worker = thread::Builder::new().spawn(move || {
+        run_input_loop(&conn, queue, state, &loop_wake)
+            .inspect_err(|_| rt.playback().shutdown().request())
+    })?;
+    Ok(InputThread {
+        cursor,
         stop,
-        ping,
+        wake,
         worker: Mutex::new(Some(worker)),
         popup_commands: popup_tx,
     })
 }
 
-pub fn init(
-    rt: &'static WlRuntime,
-    display: *mut c_void,
-    callbacks: &Callbacks,
-) -> Option<InputThread> {
-    init_impl(rt, display, *callbacks)
-}
-
 impl InputThread {
     pub(crate) fn popup(&self, command: PopupCommand) {
         if self.popup_commands.send(command).is_ok() {
-            self.ping.ping();
+            self.wake.notify_one();
         }
     }
 
-    pub(crate) fn set_cursor(&self, cef_cursor_type: u32) {
-        self.cursor_type.store(cef_cursor_type, Ordering::Release);
-        self.ping.ping();
+    pub(crate) fn set_cursor(&self, shape: CursorShape) {
+        self.cursor.send_replace(shape);
+        self.wake.notify_one();
     }
 
     /// Stop the worker and join it. Idempotent: a second call finds the join
-    /// handle already taken.
-    pub(crate) fn shutdown(&self, _rt: &'static WlRuntime) {
+    /// handle already taken. An error is what ended the worker, its panic
+    /// included.
+    pub(crate) fn shutdown(&self) -> Result<(), DetachError> {
         self.stop.store(true, Ordering::Relaxed);
-        self.ping.ping();
-        if let Some(w) = self.worker.lock().take() {
-            let _ = w.join();
-        }
+        self.wake.notify_one();
+        let worker = self.worker.lock().take();
+        worker.map_or(Ok(()), |worker| {
+            DetachError::finished("Wayland input", worker.join())
+        })
     }
 }
 
 /// Application encoding lives at the registered content endpoint.
 struct ContentInput {
-    cb: Callbacks,
+    router: Arc<Router>,
     root: std::sync::OnceLock<wl_surface::WlSurface>,
     focus: Mutex<PointerFocus>,
+    compose: Mutex<Compose>,
 }
 impl ContentInput {
     fn window_point(&self, at: &SurfacePoint) -> Option<WindowPoint> {
@@ -982,13 +1080,14 @@ impl InputTarget for ContentInput {
         let _ = self.root.set(surface.clone());
     }
     fn motion(&self, at: &SurfacePoint, modifiers: u32) {
-        if let (Some(f), Some(p)) = (self.cb.mouse_move, self.window_point(at)) {
-            f(&mut self.focus.lock(), p, modifiers);
+        if let Some(p) = self.window_point(at) {
+            self.router.mouse_move(&mut self.focus.lock(), p, modifiers);
         }
     }
     fn leave(&self, at: &SurfacePoint, modifiers: u32) {
-        if let (Some(f), Some(p)) = (self.cb.mouse_leave, self.window_point(at)) {
-            f(&mut self.focus.lock(), p, modifiers);
+        if let Some(p) = self.window_point(at) {
+            self.router
+                .mouse_leave(&mut self.focus.lock(), p, modifiers);
         }
     }
     fn button(&self, button: u32, pressed: bool, at: &SurfacePoint, modifiers: u32) {
@@ -998,60 +1097,60 @@ impl InputTarget for ContentInput {
             _ => None,
         };
         if let Some(direction) = direction {
-            if pressed && let Some(f) = self.cb.history_nav {
-                f(direction);
+            if pressed {
+                self.router.history_nav(direction);
             }
             return;
         }
-        if let (Some(f), Some(p)) = (self.cb.mouse_button, self.window_point(at)) {
-            f(button, i32::from(pressed), p, modifiers);
+        if let Some(p) = self.window_point(at) {
+            self.router
+                .mouse_button(button, i32::from(pressed), p, modifiers);
         }
     }
     fn pointer_cancel(&self) {
-        if let Some(f) = self.cb.pointer_cancel {
-            f();
-        }
+        self.router.pointer_cancel();
     }
     fn scroll(&self, at: &SurfacePoint, dx: i32, dy: i32, modifiers: u32) {
-        if let (Some(f), Some(p)) = (self.cb.scroll, self.window_point(at)) {
-            f(p, dx, dy, modifiers);
+        if let Some(p) = self.window_point(at) {
+            self.router.scroll(p, dx, dy, modifiers);
         }
     }
     fn touch(&self, id: i32, phase: TouchPhase, at: &SurfacePoint, modifiers: u32) {
-        if let (Some(f), Some(p)) = (self.cb.touch, self.window_point(at)) {
-            f(id, phase, p, modifiers);
+        if let Some(p) = self.window_point(at) {
+            self.router.touch(id, phase, p, modifiers);
         }
     }
     fn key(&self, event: &KeyEvent, pressed: bool, modifiers: u32) {
-        if let Some(f) = self.cb.key {
-            f(
-                event.keysym.raw(),
-                event.raw_code,
-                modifiers,
-                if pressed { 1 } else { 0 },
-            );
-        }
+        jfn_linux_util::input::jfn_input_dispatch_key_raw(
+            &self.router,
+            event.keysym.raw(),
+            event.raw_code,
+            modifiers,
+            i32::from(pressed),
+        );
         if !pressed {
             return;
         }
-        if let Some(composed) = jfn_linux_util::input::compose_feed(event.keysym.raw()) {
-            jfn_input::jfn_input_dispatch_text(&composed, modifiers);
+        let (composed, pending) = {
+            let mut compose = self.compose.lock();
+            (compose.feed(event.keysym.raw()), compose.pending())
+        };
+        if let Some(composed) = composed {
+            self.router.composed(&composed, modifiers);
             return;
         }
-        if jfn_linux_util::input::compose_pending() {
+        if pending {
             return;
         }
-        if let Some(f) = self.cb.char_
-            && let Some(text) = &event.utf8
-        {
+        if let Some(text) = &event.utf8 {
             for ch in text.chars() {
-                f(ch as u32, modifiers, event.raw_code);
+                self.router.typed(ch as u32, modifiers, event.raw_code);
             }
         }
     }
 }
 
-pub(crate) struct FocusBarrier(u64);
+pub struct FocusBarrier(u64);
 impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, FocusBarrier> for State {
     fn event(
         state: &mut Self,
@@ -1072,9 +1171,7 @@ impl State {
         let focused = self.protocol.has_keyboard_focus();
         if self.protocol.focused != focused {
             self.protocol.focused = focused;
-            if let Some(f) = self.cb.kb_focus {
-                f(i32::from(focused));
-            }
+            self.router.keyboard_focus(i32::from(focused));
         }
     }
 
@@ -1086,8 +1183,8 @@ impl State {
                     place,
                     input,
                     parent,
-                } => self.create_popup(generation, place, input, parent),
-                PopupCommand::Paint(paint) => self.paint_popup(paint),
+                } => self.create_popup(generation, place, &input, &parent),
+                PopupCommand::Paint(paint) => self.paint_popup(&paint),
                 PopupCommand::Destroy { generation } => self.destroy_popup(generation),
             }
         }

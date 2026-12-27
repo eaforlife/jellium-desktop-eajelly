@@ -5,6 +5,8 @@ pub mod scale;
 #[cfg(target_os = "windows")]
 mod backend;
 #[cfg(target_os = "windows")]
+mod host_window;
+#[cfg(target_os = "windows")]
 mod input;
 #[cfg(target_os = "windows")]
 mod menu;
@@ -15,11 +17,14 @@ mod mpv_host;
 #[cfg(target_os = "windows")]
 mod osr_popup;
 #[cfg(target_os = "windows")]
+mod pip;
 mod platform;
 #[cfg(target_os = "windows")]
 mod process;
 #[cfg(target_os = "windows")]
 mod render;
+#[cfg(target_os = "windows")]
+mod sink;
 #[cfg(target_os = "windows")]
 mod window;
 

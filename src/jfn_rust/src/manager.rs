@@ -1,206 +1,162 @@
-//! Headless app control-plane thread.
+//! Headless app control-plane task.
 
-use parking_lot::Mutex;
-use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
-use std::thread::{self, JoinHandle};
+use std::sync::Weak;
 
-use jfn_playback::shutdown::jfn_shutting_down;
-use jfn_wake_event::WakeEvent;
-
-pub enum ManagerMsg {
-    SetVisible(bool),
-    Suspend,
-    Resume,
-    Shutdown,
-}
+use jfn_playback::Shutdown;
+use jfn_playback::lifecycle::LifecycleEvent;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleState {
     Running,
     Hidden,
     Suspended,
-    ShuttingDown,
-}
-
-struct Manager {
-    queue: Mutex<VecDeque<ManagerMsg>>,
-    wake: WakeEvent,
-    boot_wake: WakeEvent,
-}
-
-#[allow(clippy::expect_used)] // boot invariant: wake eventfd alloc is fatal if it fails
-fn manager() -> &'static Manager {
-    static MANAGER: OnceLock<&'static Manager> = OnceLock::new();
-    MANAGER.get_or_init(|| {
-        Box::leak(Box::new(Manager {
-            queue: Mutex::new(VecDeque::new()),
-            wake: WakeEvent::new().expect("manager WakeEvent allocation failed"),
-            boot_wake: WakeEvent::new().expect("startup WakeEvent allocation failed"),
-        }))
-    })
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManagerError {
     #[error(transparent)]
     CloseDelivery(#[from] jfn_cef::CloseDeliveryError),
-    #[error("the shutdown manager thread panicked")]
-    ThreadPanicked,
+    #[error("the shutdown manager task panicked")]
+    TaskPanicked,
+    #[error("the shutdown manager task ended before it was given the web overlay")]
+    EndedBeforeActivation,
+    #[error("web overlay visibility: {0}")]
+    Visibility(#[from] jfn_cef::UiTaskRejected),
+    #[error("web overlay visibility: {visibility}; {close}")]
+    VisibilityAndClose {
+        visibility: jfn_cef::UiTaskRejected,
+        close: jfn_cef::CloseDeliveryError,
+    },
 }
 
-/// Prepare outside signal context, before producers or OS shutdown hooks exist.
-pub fn prepare_shutdown() {
-    let _ = manager();
-    jfn_playback::jfn_shutdown_set_handler(Some(jfn_manager_notify_shutdown));
-    jfn_playback::lifecycle::jfn_lifecycle_set_handlers(
-        |visible| jfn_manager_send(ManagerMsg::SetVisible(visible)),
-        || jfn_manager_send(ManagerMsg::Suspend),
-        || jfn_manager_send(ManagerMsg::Resume),
-    );
-}
-
-/// Acquires the worker before any browser exists. A failed thread spawn cannot
-/// leave an overlay needing the main loop to drain.
+/// Starts the task before any browser exists; it waits for the overlay
+/// before entering application code.
 pub struct PreparedManager {
-    sender: Option<std::sync::mpsc::SyncSender<jfn_cef::WebOverlay>>,
-    worker: Option<JoinHandle<Result<(), ManagerError>>>,
+    sender: oneshot::Sender<jfn_cef::WebOverlay>,
+    worker: JoinHandle<Result<(), ManagerError>>,
 }
 impl PreparedManager {
-    #[allow(clippy::expect_used)] // Each field is consumed exactly once here or in Drop.
+    /// # Errors
+    ///
+    /// Returns [`ManagerError::EndedBeforeActivation`] when the task ended
+    /// before it could take the overlay.
     pub fn activate(
-        mut self,
+        self,
         overlay: jfn_cef::WebOverlay,
-    ) -> JoinHandle<Result<(), ManagerError>> {
-        // The worker only waits for this value before entering application code.
+    ) -> Result<JoinHandle<Result<(), ManagerError>>, ManagerError> {
         self.sender
-            .take()
-            .expect("unactivated manager")
             .send(overlay)
-            .unwrap_or_else(|_| {
-                unreachable!("prepared manager receiver cannot exit before activation")
-            });
-        self.worker.take().expect("unactivated manager")
+            .map_err(|_unmanaged| ManagerError::EndedBeforeActivation)?;
+        Ok(self.worker)
+    }
+
+    /// Ends a manager that will not be activated: the task has ended once this
+    /// returns. The caller awaits it on every path that does not activate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ManagerError`] when the task failed or panicked.
+    pub async fn release(self) -> Result<(), ManagerError> {
+        drop(self.sender);
+        self.worker.await.unwrap_or(Err(ManagerError::TaskPanicked))
     }
 }
-impl Drop for PreparedManager {
-    fn drop(&mut self) {
-        self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+/// A manager dropped unactivated drops its sender, which ends the task before
+/// it enters the loop; only [`PreparedManager::release`] waits for that end.
+#[must_use]
+pub fn jfn_manager_prepare(
+    rt: &tokio::runtime::Handle,
+    platform: jfn_platform_abi::LivePlatform,
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    shutdown: Shutdown,
+) -> PreparedManager {
+    let (sender, receiver) = oneshot::channel();
+    let worker = rt.spawn(async move {
+        let Ok(overlay) = receiver.await else {
+            return Ok(());
+        };
+        let managed = shutdown.clone();
+        let managing = async move { manage(&overlay, lifecycle, &managed).await };
+        let ended = run_and_wake(managing, || {
+            if let Some(lease) = platform.lease() {
+                lease.platform().wake_main_loop();
+            }
+        })
+        .await;
+        if ended.is_err() {
+            shutdown.tear_down();
         }
-    }
-}
-pub fn jfn_manager_prepare() -> std::io::Result<PreparedManager> {
-    let _ = manager();
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let worker = thread::Builder::new()
-        .name("jfn-manager".into())
-        .spawn(move || {
-            let Ok(overlay) = receiver.recv() else {
-                return Ok(());
-            };
-            run_and_wake(
-                || manager_loop(&overlay),
-                || {
-                    if let Some(lease) = jfn_platform_abi::try_lease() {
-                        lease.platform().wake_main_loop();
-                    }
-                },
-            )
-        })?;
-    Ok(PreparedManager {
-        sender: Some(sender),
-        worker: Some(worker),
-    })
+        ended
+    });
+    PreparedManager { sender, worker }
 }
 
-pub fn jfn_manager_notify_shutdown() {
-    manager().boot_wake.signal();
-    manager().wake.signal();
-}
-
-/// Forwards the signal-safe wake into mpv while startup owns event ingestion.
-/// The worker is joined before playback ingestion or native teardown can start.
+/// Forwards the shutdown wake into mpv while startup owns event ingestion.
 pub struct BootShutdownWake {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 impl BootShutdownWake {
-    pub fn start() -> std::io::Result<Self> {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = std::sync::Arc::clone(&stop);
-        let manager = manager();
-        let worker = thread::Builder::new()
-            .name("jfn-startup-wake".into())
-            .spawn(move || {
-                loop {
-                    manager.boot_wake.wait();
-                    manager.boot_wake.drain();
-                    if stopped.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    if jfn_shutting_down() {
-                        jfn_mpv::api::jfn_mpv_wakeup();
-                    }
-                }
-            })?;
-        Ok(Self {
-            stop,
-            worker: Some(worker),
-        })
+    #[must_use]
+    pub fn start(
+        rt: &tokio::runtime::Handle,
+        mpv: Weak<jfn_mpv::Handle>,
+        shutdown: Shutdown,
+    ) -> Self {
+        let task = rt.spawn(async move {
+            shutdown.requested().await;
+            if let Some(mpv) = mpv.upgrade() {
+                mpv.wakeup();
+            }
+        });
+        Self { task }
+    }
+
+    pub async fn stop(mut self) {
+        self.task.abort();
+        // Resolves once the task has ended, by cancellation here.
+        if let Err(ended) = (&mut self.task).await
+            && ended.is_panic()
+        {
+            std::panic::resume_unwind(ended.into_panic());
+        }
     }
 }
 impl Drop for BootShutdownWake {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        manager().boot_wake.signal();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        self.task.abort();
+    }
+}
+
+async fn manage(
+    overlay: &jfn_cef::WebOverlay,
+    lifecycle: UnboundedReceiver<LifecycleEvent>,
+    shutdown: &Shutdown,
+) -> Result<(), ManagerError> {
+    let followed = follow_lifecycle(overlay, lifecycle, shutdown).await;
+    shutdown.tear_down();
+    match (followed, overlay.close().await) {
+        (Ok(()), closed) => Ok(closed?),
+        (Err(visibility), Ok(())) => Err(visibility.into()),
+        (Err(visibility), Err(close)) => {
+            Err(ManagerError::VisibilityAndClose { visibility, close })
         }
     }
 }
 
-pub fn jfn_manager_send(msg: ManagerMsg) {
-    manager().queue.lock().push_back(msg);
-    manager().wake.signal();
-}
-
-fn manager_loop(overlay: &jfn_cef::WebOverlay) -> Result<(), ManagerError> {
-    let manager = manager();
+async fn follow_lifecycle(
+    overlay: &jfn_cef::WebOverlay,
+    mut lifecycle: UnboundedReceiver<LifecycleEvent>,
+    shutdown: &Shutdown,
+) -> Result<(), jfn_cef::UiTaskRejected> {
     let mut state = LifecycleState::Running;
     loop {
-        manager.wake.drain();
-
-        let work: VecDeque<ManagerMsg> = {
-            let mut queue = manager.queue.lock();
-            if jfn_shutting_down() && state != LifecycleState::ShuttingDown {
-                queue.push_back(ManagerMsg::Shutdown);
-            }
-            std::mem::take(&mut *queue)
-        };
-        for message in work {
-            state = transition(overlay, state, message)?;
-            if state == LifecycleState::ShuttingDown {
-                return Ok(());
-            }
-        }
-        manager.wake.wait();
-    }
-}
-
-fn hide(
-    overlay: &jfn_cef::WebOverlay,
-    hidden: bool,
-    from: LifecycleState,
-    to: LifecycleState,
-) -> LifecycleState {
-    match overlay.set_hidden(hidden) {
-        Ok(()) => to,
-        Err(e) => {
-            tracing::error!(target: "Main", "web overlay hidden={hidden}: {e}; staying {from:?}");
-            from
+        tokio::select! {
+            biased;
+            () = shutdown.requested() => return Ok(()),
+            Some(event) = lifecycle.recv() => state = transition(overlay, state, event)?,
         }
     }
 }
@@ -208,36 +164,37 @@ fn hide(
 fn transition(
     overlay: &jfn_cef::WebOverlay,
     state: LifecycleState,
-    message: ManagerMsg,
-) -> Result<LifecycleState, ManagerError> {
-    use LifecycleState::{Hidden, Running, ShuttingDown, Suspended};
-    match (state, message) {
-        (ShuttingDown, _) => Ok(ShuttingDown),
-        (_, ManagerMsg::Shutdown) => {
-            run_shutdown(overlay)?;
-            Ok(ShuttingDown)
+    event: LifecycleEvent,
+) -> Result<LifecycleState, jfn_cef::UiTaskRejected> {
+    use LifecycleState::{Hidden, Running, Suspended};
+    match (state, event) {
+        (Running, LifecycleEvent::Visible(false)) => {
+            overlay.set_hidden(true)?;
+            Ok(Hidden)
         }
-        (Running, ManagerMsg::SetVisible(false)) => Ok(hide(overlay, true, state, Hidden)),
-        (Hidden, ManagerMsg::SetVisible(true)) => Ok(hide(overlay, false, state, Running)),
-        (Running, ManagerMsg::Suspend) => Ok(hide(overlay, true, state, Suspended)),
-        (Hidden, ManagerMsg::Suspend) => Ok(Suspended),
-        (Suspended, ManagerMsg::Resume) => Ok(hide(overlay, false, state, Running)),
+        (Hidden, LifecycleEvent::Visible(true)) | (Suspended, LifecycleEvent::Resume) => {
+            overlay.set_hidden(false)?;
+            Ok(Running)
+        }
+        (Running, LifecycleEvent::Suspend) => {
+            overlay.set_hidden(true)?;
+            Ok(Suspended)
+        }
+        (Hidden, LifecycleEvent::Suspend) => Ok(Suspended),
         _ => Ok(state),
     }
 }
 
-fn run_shutdown(overlay: &jfn_cef::WebOverlay) -> Result<(), ManagerError> {
-    jfn_playback::shutdown::jfn_shutdown_fanout();
-    overlay.close_blocking()?;
-    Ok(())
-}
-
-fn run_and_wake<R, W>(run: R, wake: W) -> Result<(), ManagerError>
+/// `run` is a task of its own, so its panic is reported here and the wake
+/// still happens.
+async fn run_and_wake<R, W>(run: R, wake: W) -> Result<(), ManagerError>
 where
-    R: FnOnce() -> Result<(), ManagerError>,
+    R: Future<Output = Result<(), ManagerError>> + Send + 'static,
     W: FnOnce(),
 {
-    let result = catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(ManagerError::ThreadPanicked));
+    let result = tokio::spawn(run)
+        .await
+        .unwrap_or(Err(ManagerError::TaskPanicked));
     wake();
     result
 }
@@ -248,30 +205,45 @@ mod tests {
 
     use super::*;
 
+    fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_current_thread().build()
+    }
+
     #[test]
-    fn dropping_unactivated_manager_joins_without_entering_runtime() -> std::io::Result<()> {
-        let manager = jfn_manager_prepare()?;
+    fn dropping_unactivated_manager_ends_its_task_before_the_loop() -> std::io::Result<()> {
+        let rt = runtime()?;
+        let (_lifecycle, events) = tokio::sync::mpsc::unbounded_channel();
+        let PreparedManager { sender, worker } = jfn_manager_prepare(
+            rt.handle(),
+            jfn_platform_abi::LivePlatform::preparing(),
+            events,
+            Shutdown::new().0,
+        );
         // There is no installed platform or CEF session in this unit test.
         // Entering manager_loop or its wake callback would violate that setup.
-        drop(manager);
+        drop(sender);
+        assert!(matches!(rt.block_on(worker), Ok(Ok(()))));
         Ok(())
     }
 
     #[test]
-    fn confirmed_close_wakes_main_and_returns_success() {
+    fn confirmed_close_wakes_main_and_returns_success() -> std::io::Result<()> {
         let woken = AtomicBool::new(false);
-        let result = run_and_wake(|| Ok(()), || woken.store(true, Ordering::Release));
+        let result = runtime()?.block_on(run_and_wake(async { Ok(()) }, || {
+            woken.store(true, Ordering::Release);
+        }));
         assert!(woken.load(Ordering::Acquire));
         assert!(result.is_ok());
+        Ok(())
     }
 
     #[test]
-    fn post_rejection_wakes_main_and_returns_its_diagnostic() {
+    fn post_rejection_wakes_main_and_returns_its_diagnostic() -> std::io::Result<()> {
         let woken = AtomicBool::new(false);
-        let result = run_and_wake(
-            || Err(jfn_cef::CloseDeliveryError::PostRejected.into()),
+        let result = runtime()?.block_on(run_and_wake(
+            async { Err(jfn_cef::CloseDeliveryError::PostRejected.into()) },
             || woken.store(true, Ordering::Release),
-        );
+        ));
         assert!(woken.load(Ordering::Acquire));
         assert!(matches!(
             result,
@@ -279,15 +251,16 @@ mod tests {
                 jfn_cef::CloseDeliveryError::PostRejected
             ))
         ));
+        Ok(())
     }
 
     #[test]
-    fn task_cancellation_wakes_main_and_returns_its_diagnostic() {
+    fn task_cancellation_wakes_main_and_returns_its_diagnostic() -> std::io::Result<()> {
         let woken = AtomicBool::new(false);
-        let result = run_and_wake(
-            || Err(jfn_cef::CloseDeliveryError::TaskCanceled.into()),
+        let result = runtime()?.block_on(run_and_wake(
+            async { Err(jfn_cef::CloseDeliveryError::TaskCanceled.into()) },
             || woken.store(true, Ordering::Release),
-        );
+        ));
         assert!(woken.load(Ordering::Acquire));
         assert!(matches!(
             result,
@@ -295,16 +268,18 @@ mod tests {
                 jfn_cef::CloseDeliveryError::TaskCanceled
             ))
         ));
+        Ok(())
     }
 
     #[test]
-    fn manager_unwind_wakes_main_and_returns_thread_panicked() {
+    fn manager_unwind_wakes_main_and_returns_task_panicked() -> std::io::Result<()> {
         let woken = AtomicBool::new(false);
-        let result = run_and_wake(
-            || std::panic::resume_unwind(Box::new("manager unwind")),
+        let result = runtime()?.block_on(run_and_wake(
+            async { std::panic::resume_unwind(Box::new("manager unwind")) },
             || woken.store(true, Ordering::Release),
-        );
+        ));
         assert!(woken.load(Ordering::Acquire));
-        assert!(matches!(result, Err(ManagerError::ThreadPanicked)));
+        assert!(matches!(result, Err(ManagerError::TaskPanicked)));
+        Ok(())
     }
 }

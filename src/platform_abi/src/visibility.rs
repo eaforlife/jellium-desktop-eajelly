@@ -13,16 +13,14 @@ pub enum Visibility {
 
 impl Visibility {
     /// The visibility a boolean predicate asks for.
-    pub fn shown(shown: bool) -> Visibility {
-        if shown {
-            Visibility::Shown
-        } else {
-            Visibility::Hidden
-        }
+    #[must_use]
+    pub const fn shown(shown: bool) -> Self {
+        if shown { Self::Shown } else { Self::Hidden }
     }
 
-    pub fn is_shown(self) -> bool {
-        matches!(self, Visibility::Shown)
+    #[must_use]
+    pub const fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
     }
 }
 
@@ -36,28 +34,49 @@ pub struct VisibilityCommit {
 
 impl VisibilityCommit {
     /// Minted at the commit site, by the surface's allocator alone.
-    pub fn issued(visibility: Visibility, ack: Ack) -> VisibilityCommit {
-        VisibilityCommit { visibility, ack }
+    pub const fn issued(visibility: Visibility, ack: Ack) -> Self {
+        Self { visibility, ack }
     }
 
-    /// Blocks until the compositor acknowledged the commit.
-    pub fn acknowledged(self) -> Visibility {
-        (self.ack.0)();
+    /// Resolves once the compositor acknowledged the commit.
+    pub async fn acknowledged(self) -> Visibility {
+        if let Ack::Deferred(wait) = self.ack {
+            wait.await;
+        }
         self.visibility
+    }
+
+    /// The visibility when the platform call applied the change before it
+    /// returned.
+    ///
+    /// # Errors
+    /// Hands back the commit when its acknowledgement is still to come.
+    pub fn applied(self) -> Result<Visibility, Self> {
+        match self.ack {
+            Ack::Immediate => Ok(self.visibility),
+            Ack::Deferred(_) => Err(self),
+        }
     }
 }
 
 /// How a backend learns its commit landed.
-pub struct Ack(Box<dyn FnOnce() + Send>);
+pub enum Ack {
+    /// The platform call applied the change before it returned.
+    Immediate,
+    /// Resolves once the compositor acknowledged the commit. The wait is a
+    /// future, so a requester that runs on a runtime awaits it there.
+    Deferred(std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
+}
 
 impl Ack {
     /// The platform call applied the change before it returned.
-    pub fn immediate() -> Ack {
-        Ack(Box::new(|| {}))
+    #[must_use]
+    pub const fn immediate() -> Self {
+        Self::Immediate
     }
 
-    /// `wait` blocks until the compositor acknowledged the commit.
-    pub fn deferred(wait: Box<dyn FnOnce() + Send>) -> Ack {
-        Ack(wait)
+    /// `wait` resolves once the compositor acknowledged the commit.
+    pub fn deferred(wait: impl Future<Output = ()> + Send + 'static) -> Self {
+        Self::Deferred(Box::pin(wait))
     }
 }

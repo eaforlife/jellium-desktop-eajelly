@@ -1,6 +1,6 @@
 //! Blocking work keeps ownership until a worker has actually been acquired.
 
-pub type Work = Box<dyn FnOnce() + Send>;
+pub type Work = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub struct BlockingError {
     source: std::io::Error,
@@ -35,16 +35,24 @@ impl std::error::Error for BlockingError {
 
 /// `spawn` acquires a worker for the supplied job. Rejection returns the exact
 /// original work, including native owners captured by it, to the caller.
+///
+/// # Errors
+/// Fails when `spawn` cannot acquire a worker; the error carries the
+/// original work.
+///
+/// # Panics
+/// Never: a rejected worker never runs its job, so the work is still in
+/// its slot.
 pub fn spawn_preserving(
     work: Work,
     spawn: impl FnOnce(Work) -> std::io::Result<std::thread::JoinHandle<()>>,
 ) -> Result<std::thread::JoinHandle<()>, BlockingError> {
     let slot = std::sync::Arc::new(parking_lot::Mutex::new(Some(work)));
     let worker_slot = slot.clone();
-    match spawn(Box::new(move || {
+    match spawn(Box::pin(async move {
         let work = worker_slot.lock().take();
         if let Some(work) = work {
-            work();
+            work.await;
         }
     })) {
         Ok(worker) => Ok(worker),
@@ -69,7 +77,7 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
         let result = spawn_preserving(
-            Box::new(move || {
+            Box::pin(async move {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(owner);
             }),
@@ -78,7 +86,10 @@ mod tests {
         let Err(error) = result else { unreachable!() };
         assert!(observer.upgrade().is_some());
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
-        error.into_work()();
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+            unreachable!()
+        };
+        rt.block_on(error.into_work());
         assert!(observer.upgrade().is_none());
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }

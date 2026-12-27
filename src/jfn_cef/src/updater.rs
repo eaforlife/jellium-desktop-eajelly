@@ -47,7 +47,12 @@ fn trusted_digest(digest: &str) -> bool {
 /// Download the installer on a worker thread, launch it, then request a clean
 /// application shutdown. Returns immediately so CEF's IPC thread never blocks.
 #[cfg(target_os = "windows")]
-pub(crate) fn install(url: &str, digest: &str, expected_size: u64) -> bool {
+pub(crate) fn install(
+    url: &str,
+    digest: &str,
+    expected_size: u64,
+    shutdown: jfn_playback::Shutdown,
+) -> bool {
     if !trusted_installer_url(url)
         || !trusted_digest(digest)
         || expected_size == 0
@@ -62,7 +67,7 @@ pub(crate) fn install(url: &str, digest: &str, expected_size: u64) -> bool {
     let url = url.to_owned();
     let digest = digest.to_ascii_lowercase();
     let _ = std::thread::spawn(move || {
-        if let Err(error) = download_and_launch(&url, &digest, expected_size) {
+        if let Err(error) = download_and_launch(&url, &digest, expected_size, &shutdown) {
             jfn_logging::log(
                 jfn_logging::Category::Cef,
                 jfn_logging::Level::Error,
@@ -79,6 +84,7 @@ fn download_and_launch(
     url: &str,
     expected_digest: &str,
     expected_size: u64,
+    shutdown: &jfn_playback::Shutdown,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     jfn_logging::log(
         jfn_logging::Category::Cef,
@@ -140,12 +146,17 @@ fn download_and_launch(
     std::process::Command::new(&installer)
         .args(["/SP-", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
         .spawn()?;
-    jfn_playback::shutdown::jfn_shutdown_initiate();
+    shutdown.request();
     Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn install(_url: &str, _digest: &str, _expected_size: u64) -> bool {
+pub(crate) fn install(
+    _url: &str,
+    _digest: &str,
+    _expected_size: u64,
+    _shutdown: jfn_playback::Shutdown,
+) -> bool {
     false
 }
 

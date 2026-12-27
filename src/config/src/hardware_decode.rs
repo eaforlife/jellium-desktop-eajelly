@@ -19,7 +19,8 @@ const CURRENT_OS: TargetOs = TargetOs::Windows;
 #[cfg(target_os = "macos")]
 const CURRENT_OS: TargetOs = TargetOs::Macos;
 
-pub fn hwdec_options() -> &'static [&'static str] {
+#[must_use]
+pub const fn hwdec_options() -> &'static [&'static str] {
     match CURRENT_OS {
         TargetOs::Linux => &["auto", "no", "vaapi", "nvdec", "vulkan"],
         TargetOs::Windows => &["auto", "no", "d3d11va", "nvdec-copy", "vulkan"],
@@ -33,14 +34,15 @@ pub struct Hwdec(&'static str);
 
 impl Hwdec {
     /// The mpv `hwdec` option value.
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         self.0
     }
 }
 
 impl Default for Hwdec {
     fn default() -> Self {
-        Hwdec(HWDEC_DEFAULT)
+        Self(HWDEC_DEFAULT)
     }
 }
 
@@ -52,9 +54,6 @@ impl serde::Serialize for Hwdec {
 
 impl<'de> serde::Deserialize<'de> for Hwdec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Owned, not borrowed: settings.json is read through `lenient`,
-        // which hands over an owned `serde_json::Value`, and a borrowed
-        // `&str` cannot come out of one, so every saved mode was dropped.
         let value = String::deserialize(deserializer)?;
         value.parse().map_err(serde::de::Error::custom)
     }
@@ -79,7 +78,7 @@ impl std::str::FromStr for Hwdec {
         hwdec_options()
             .iter()
             .find(|option| **option == value)
-            .map(|option| Hwdec(option))
+            .map(|option| Self(option))
             .ok_or_else(|| UnknownHwdec {
                 value: value.to_owned(),
             })
@@ -133,13 +132,21 @@ mod tests {
     /// so a saved mode must survive that path and garbage must still be ignored.
     #[test]
     fn saved_mode_survives_settings_load() {
-        let load = |json: &str| {
-            serde_json::from_str::<crate::SettingsFile>(json)
-                .expect("valid json")
-                .hwdec
-                .map(Hwdec::as_str)
-        };
-        assert_eq!(load(r#"{"hwdec":"auto"}"#), Some("auto"));
-        assert_eq!(load(r#"{"hwdec":"garbage"}"#), None);
+        let settings =
+            serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"auto"}"#).expect("valid json");
+        assert_eq!(settings.hwdec.map(Hwdec::as_str), Some("auto"));
+    }
+
+    #[test]
+    fn an_unknown_saved_mode_fails_the_settings_load() {
+        let error = serde_json::from_str::<crate::SettingsFile>(r#"{"hwdec":"garbage"}"#)
+            .map(|settings| settings.hwdec)
+            .expect_err("an unknown mode fails the load");
+        assert!(
+            error
+                .to_string()
+                .starts_with("'garbage' is not a hardware-decode mode this OS offers"),
+            "{error}"
+        );
     }
 }

@@ -1,9 +1,7 @@
 //! Shared picture-in-picture state and aspect-preserving sizing.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use parking_lot::Mutex;
+use std::sync::LazyLock;
+use tokio::sync::watch;
 
 use crate::PhysicalSize;
 
@@ -13,29 +11,26 @@ pub const MINIMUM_CONTROL_WIDTH: i32 = 240;
 pub const MINIMUM_CONTROL_HEIGHT: i32 = 240;
 pub const MAXIMUM_SCREEN_FRACTION: f64 = 0.50;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-type Subscriber = Arc<dyn Fn(bool) + Send + Sync>;
-static SUBSCRIBERS: Mutex<Vec<Subscriber>> = Mutex::new(Vec::new());
+static ACTIVE: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
 #[must_use]
 pub fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire)
+    *ACTIVE.borrow()
 }
 
-/// Publish a platform-confirmed PiP mode change.
 pub fn notify(active: bool) {
-    if ACTIVE.swap(active, Ordering::AcqRel) == active {
-        return;
-    }
-    let subscribers = SUBSCRIBERS.lock().clone();
-    for subscriber in subscribers {
-        subscriber(active);
-    }
+    ACTIVE.send_if_modified(|value| {
+        if *value == active {
+            return false;
+        }
+        *value = active;
+        true
+    });
 }
 
-/// Register a process-lifetime PiP mode listener.
-pub fn subscribe(f: impl Fn(bool) + Send + Sync + 'static) {
-    SUBSCRIBERS.lock().push(Arc::new(f));
+#[must_use]
+pub fn subscribe() -> watch::Receiver<bool> {
+    ACTIVE.subscribe()
 }
 
 /// Largest aspect-preserving size inside `fraction` of both display axes.

@@ -3,7 +3,7 @@
 use iced_core::widget::Id;
 use iced_core::{Element, Length, Padding};
 use iced_widget::{Widget as _, button, checkbox, column, scrollable, text};
-use jfn_platform_abi::{DisplayBackend, WindowDecorations};
+use jfn_platform_abi::{DisplayBackend, PlatformError, PlatformLease, WindowDecorations};
 
 use crate::shell::controls;
 use crate::shell::theme::{self, Theme};
@@ -56,11 +56,15 @@ pub enum Message {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
     None,
-    Dismiss,
     ResetSavedServer,
 }
 
 pub struct Settings {
+    #[cfg(test)]
+    _test_directory: Option<tempfile::TempDir>,
+    platform: PlatformLease,
+    current: jfn_config::CurrentSettings,
+    directories: jfn_paths::Directories,
     pub audio_passthrough: String,
     pub device_name: String,
     pub device_name_default: String,
@@ -68,38 +72,114 @@ pub struct Settings {
     decoration_options: Vec<Option<WindowDecorations>>,
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Settings {
-    pub fn new() -> Self {
-        let decoration_options = jfn_platform_abi::try_lease().map_or_else(Vec::new, |lease| {
-            let platform = lease.platform();
-            decoration_options(
-                platform.window_decorations_supported(),
-                platform.window_decoration_options().iter(),
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::DeviceNameError`] when this machine's own
+    /// name cannot be read.
+    pub fn new(
+        platform: PlatformLease,
+        current: jfn_config::CurrentSettings,
+        directories: jfn_paths::Directories,
+    ) -> Result<Self, jfn_config::DeviceNameError> {
+        let device_name_default = jfn_config::default_device_name()?;
+        let decoration_options = decoration_options(
+            platform.platform().window_decorations_supported(),
+            platform.platform().window_decoration_options().iter(),
+        );
+        let (audio_passthrough, device_name, server_available) = current.read(|settings| {
+            (
+                settings.audio_passthrough().to_owned(),
+                settings.device_name().to_owned(),
+                !settings.server_url().is_empty(),
             )
         });
-        Self {
-            audio_passthrough: jfn_config::audio_passthrough(),
-            device_name: jfn_config::device_name(),
-            device_name_default: jfn_config::default_device_name(),
-            server_available: !jfn_config::server_url().is_empty(),
+        Ok(Self {
+            #[cfg(test)]
+            _test_directory: None,
+            platform,
+            current,
+            directories,
+            audio_passthrough,
+            device_name,
+            device_name_default,
+            server_available,
             decoration_options,
+        })
+    }
+
+    /// The Advanced group: window chrome, device identity and logging.
+    fn advanced(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
+        let mut advanced = column![].spacing(16);
+        if !self.decoration_options.is_empty() {
+            advanced = advanced.push(Self::selection(
+                "Window Decorations",
+                controls::select(
+                    WINDOW_DECORATION_CONTROL,
+                    self.current
+                        .read(jfn_config::Settings::configured_window_decorations),
+                    self.decoration_options.clone(),
+                    |value| decoration_label(*value),
+                    Message::WindowDecorationsChanged,
+                ),
+                "How the window titlebar is drawn. Changing requires restart.",
+            ));
         }
+        let backend = self.platform.platform().display();
+        if backend == DisplayBackend::MacOS {
+            advanced = advanced.push(Self::toggle(
+                TRANSPARENT_TITLEBAR_CONTROL,
+                "Transparent Titlebar",
+                self.current.read(jfn_config::Settings::transparent_titlebar),
+                Message::TransparentTitlebarChanged,
+                "Overlay traffic light buttons on the window content instead of a separate titlebar. Requires restart.",
+            ));
+        }
+        advanced = advanced
+            .push(Self::toggle(
+                HIDE_SCROLLBAR_CONTROL,
+                "Hide Scrollbar",
+                self.current.read(jfn_config::Settings::hide_scrollbar),
+                Message::HideScrollbarChanged,
+                "Hide scrollbars throughout the app. Scrolling with the wheel, trackpad, and keyboard still works. Requires restart.",
+            ))
+            .push(Self::setting(
+                "Device Name",
+                crate::shell::field::field(backend, DEVICE_NAME_FIELD, &self.device_name_default, &self.device_name)
+                    .on_input(Message::DeviceNameEdited)
+                    .on_submit(Message::CommitDeviceName)
+                    .on_unfocus(Message::CommitDeviceName)
+                    .padding(Padding::from([8, 10]))
+                    .boxed(),
+                "Identifies this machine to the server. Leave blank to use the system hostname.",
+            ))
+            .push(Self::selection(
+                "Log Level",
+                controls::select(
+                    LOG_LEVEL_CONTROL,
+                    self.current.read(|settings| settings.log_level().to_owned()),
+                    ["", "verbose", "debug", "warn", "error"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    |value: &String| log_level_label(value),
+                    Message::LogLevelChanged,
+                ),
+                "Set the application log verbosity level.",
+            ));
+        Self::group(SECTION_TITLES[3], advanced)
     }
 
     pub fn view(&self) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
-        let hwdec_selected = Self::selected_hwdec(jfn_config::hwdec());
-        let audio_channels = jfn_config::audio_channels();
-        let log_level = jfn_config::log_level();
+        let hwdec_selected = self
+            .current
+            .read(|settings| settings.hwdec().as_str().to_owned());
+        let audio_channels = self
+            .current
+            .read(|settings| settings.audio_channels().to_owned());
 
         let mut controls = column![
-            text("Playback changes apply to the next media load; display changes apply immediately or after restart as noted.").class(Some(theme::MUTED)),
-            self.group(SECTION_TITLES[0], column![self.selection(
+            text("Playback settings apply while the player is running.").class(Some(theme::MUTED)),
+            Self::group(SECTION_TITLES[0], column![Self::selection(
                 "Hardware Decoding",
                 controls::select(
                     HARDWARE_DECODING_CONTROL,
@@ -110,10 +190,10 @@ impl Settings {
                 ),
                 "Hardware video decoding mode. Use \"auto\" for automatic detection or \"no\" to disable.",
             )]),
-            self.group(SECTION_TITLES[1], column![
-                self.setting(
+            Self::group(SECTION_TITLES[1], column![
+                Self::setting(
                     "Audio Passthrough",
-                    crate::shell::field::field(AUDIO_PASSTHROUGH_FIELD, "", &self.audio_passthrough)
+                    crate::shell::field::field(self.platform.platform().display(), AUDIO_PASSTHROUGH_FIELD, "", &self.audio_passthrough)
                         .on_input(Message::AudioPassthroughEdited)
                         .on_submit(Message::CommitAudioPassthrough)
                         .on_unfocus(Message::CommitAudioPassthrough)
@@ -121,14 +201,14 @@ impl Settings {
                         .boxed(),
                     "Comma-separated list of codecs to pass through to the audio device (e.g. ac3,eac3,dts-hd,truehd). Leave empty to disable.",
                 ),
-                self.toggle(
+                Self::toggle(
                     EXCLUSIVE_AUDIO_CONTROL,
                     "Exclusive Audio Output",
-                    jfn_config::audio_exclusive(),
+                    self.current.read(jfn_config::Settings::audio_exclusive),
                     Message::ExclusiveAudioOutputChanged,
                     "Take exclusive control of the audio device during playback. May reduce latency but prevents other apps from playing audio.",
                 ),
-                self.selection(
+                Self::selection(
                     "Audio Channel Layout",
                     controls::select(
                         CHANNEL_LAYOUT_CONTROL,
@@ -140,86 +220,30 @@ impl Settings {
                     "Force a specific channel layout. Leave empty for auto-detection.",
                 ),
             ]),
-            self.group(SECTION_TITLES[2], column![self.toggle(
+            Self::group(SECTION_TITLES[2], column![Self::toggle(
                 FORCE_TRANSCODE_CONTROL,
                 "Force Transcoding",
-                jfn_config::force_transcoding(),
+                self.current.read(jfn_config::Settings::force_transcoding),
                 Message::ForceTranscodingChanged,
                 "Always request a transcoded stream from the server, even when direct play would work.",
             )]),
         ]
         .spacing(22);
 
-        let mut advanced = column![].spacing(16);
-        if !self.decoration_options.is_empty() {
-            advanced = advanced.push(self.selection(
-                "Window Decorations",
-                controls::select(
-                    WINDOW_DECORATION_CONTROL,
-                    jfn_config::configured_window_decorations(),
-                    self.decoration_options.clone(),
-                    decoration_label,
-                    Message::WindowDecorationsChanged,
-                ),
-                "How the window titlebar is drawn. Changing requires restart.",
-            ));
-        }
-        if jfn_platform_abi::try_lease()
-            .is_some_and(|lease| transparent_titlebar_visible(lease.platform().display()))
-        {
-            advanced = advanced.push(self.toggle(
-                TRANSPARENT_TITLEBAR_CONTROL,
-                "Transparent Titlebar",
-                jfn_config::transparent_titlebar(),
-                Message::TransparentTitlebarChanged,
-                "Overlay traffic light buttons on the window content instead of a separate titlebar. Requires restart.",
-            ));
-        }
-        advanced = advanced
-            .push(self.toggle(
-                HIDE_SCROLLBAR_CONTROL,
-                "Hide Scrollbar",
-                jfn_config::hide_scrollbar(),
-                Message::HideScrollbarChanged,
-                "Hide scrollbars throughout the app. Scrolling with the wheel, trackpad, and keyboard still works. Requires restart.",
-            ))
-            .push(self.setting(
-                "Device Name",
-                crate::shell::field::field(DEVICE_NAME_FIELD, &self.device_name_default, &self.device_name)
-                    .on_input(Message::DeviceNameEdited)
-                    .on_submit(Message::CommitDeviceName)
-                    .on_unfocus(Message::CommitDeviceName)
-                    .padding(Padding::from([8, 10]))
-                    .boxed(),
-                "Identifies this machine to the server. Leave blank to use the system hostname.",
-            ))
-            .push(self.selection(
-                "Log Level",
-                controls::select(
-                    LOG_LEVEL_CONTROL,
-                    log_level,
-                    ["", "verbose", "debug", "warn", "error"]
-                        .map(str::to_owned)
-                        .to_vec(),
-                    |value: &String| log_level_label(value),
-                    Message::LogLevelChanged,
-                ),
-                "Set the application log verbosity level.",
-            ));
-        controls = controls.push(self.group(SECTION_TITLES[3], advanced));
+        controls = controls.push(self.advanced());
         if self.server_available {
             controls = controls
-                .push(self.group(
+                .push(Self::group(
                     SECTION_TITLES[4],
-                    column![self.action(
+                    column![Self::action(
                         OPEN_MPV_CONFIG_CONTROL,
                         "Open mpv config directory",
                         Message::OpenMpvConfigDirectory,
                     )],
                 ))
-                .push(self.group(
+                .push(Self::group(
                     SECTION_TITLES[5],
-                    column![self.action(
+                    column![Self::action(
                         RESET_SERVER_CONTROL,
                         "Reset Saved Server",
                         Message::ResetSavedServer,
@@ -233,12 +257,7 @@ impl Settings {
             .boxed()
     }
 
-    /// The mode the Hardware Decoding control shows: the stored value itself,
-    /// so an unset setting shows the mode mpv is given, not a guess.
-    fn selected_hwdec(hwdec: jfn_config::Hwdec) -> String {
-        hwdec.as_str().to_owned()
-    }
-
+    #[must_use]
     pub fn hardware_decoding_choices() -> Vec<String> {
         jfn_config::hwdec_options()
             .iter()
@@ -246,98 +265,127 @@ impl Settings {
             .collect()
     }
 
-    pub fn commit_text(&mut self, message: Message) {
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn commit_text(&mut self, message: &Message) -> Result<(), jfn_config::SettingsError> {
         match message {
-            Message::CommitAudioPassthrough => {
-                jfn_config::set_audio_passthrough(&self.audio_passthrough);
-                jfn_mpv::api::apply_runtime_setting("audioPassthrough", &self.audio_passthrough);
-                jfn_config::settings_save();
-            }
-            Message::CommitDeviceName => {
-                jfn_config::set_device_name(&self.device_name, &self.device_name_default);
-                jfn_config::settings_save();
-            }
-            _ => {}
+            Message::CommitAudioPassthrough => self.current.change_and_save(|settings| {
+                settings.set_audio_passthrough(&self.audio_passthrough)
+            }),
+            Message::CommitDeviceName => self.current.change_and_save(|settings| {
+                settings.set_device_name(&self.device_name, &self.device_name_default);
+            }),
+            _ => Ok(()),
         }
     }
 
     /// Commits both text drafts before the containing overlay is dismissed.
-    pub fn dismiss(&mut self) -> Outcome {
-        self.commit_text(Message::CommitAudioPassthrough);
-        self.commit_text(Message::CommitDeviceName);
-        Outcome::Dismiss
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn dismiss(&mut self) -> Result<(), jfn_config::SettingsError> {
+        self.commit_text(&Message::CommitAudioPassthrough)?;
+        self.commit_text(&Message::CommitDeviceName)
     }
 
-    pub fn update(&mut self, message: Message) -> Outcome {
+    /// # Errors
+    ///
+    /// Returns the [`jfn_config::SettingsError`] of a save that could not be
+    /// requested.
+    pub fn update(&mut self, message: Message) -> Result<Outcome, jfn_config::SettingsError> {
         match message {
-            Message::HardwareDecodingChanged(value) => {
-                if let Ok(hwdec) = value.parse() {
-                    jfn_config::set_hwdec(hwdec);
-                    jfn_mpv::api::apply_runtime_setting("hwdec", &value);
-                    jfn_config::settings_save();
+            Message::HardwareDecodingChanged(value) => match value.parse::<jfn_config::Hwdec>() {
+                Ok(hwdec) => self
+                    .current
+                    .change_and_save(|settings| settings.set_hwdec(hwdec))?,
+                Err(error) => {
+                    self.platform
+                        .failed(PlatformError::new("hardware decoding setting", error));
+                    return Ok(Outcome::None);
                 }
-            }
+            },
             Message::AudioPassthroughEdited(value) => {
                 self.audio_passthrough = value;
-                return Outcome::None;
+                return Ok(Outcome::None);
             }
             Message::CommitAudioPassthrough => {
-                self.commit_text(Message::CommitAudioPassthrough);
-                return Outcome::None;
+                self.commit_text(&Message::CommitAudioPassthrough)?;
+                return Ok(Outcome::None);
             }
-            Message::ExclusiveAudioOutputChanged(value) => {
-                jfn_config::set_audio_exclusive(value);
-                jfn_mpv::api::apply_runtime_setting("audioExclusive", &value.to_string());
-            }
-            Message::AudioChannelLayoutChanged(value) => {
-                jfn_config::set_audio_channels(&value);
-                jfn_mpv::api::apply_runtime_setting("audioChannels", &value);
-            }
-            Message::ForceTranscodingChanged(value) => jfn_config::set_force_transcoding(value),
+            Message::ExclusiveAudioOutputChanged(value) => self
+                .current
+                .change_and_save(|settings| settings.set_audio_exclusive(value))?,
+            Message::AudioChannelLayoutChanged(value) => self
+                .current
+                .change_and_save(|settings| settings.set_audio_channels(&value))?,
+            Message::ForceTranscodingChanged(value) => self
+                .current
+                .change_and_save(|settings| settings.set_force_transcoding(value))?,
             Message::WindowDecorationsChanged(value) => {
-                jfn_config::set_window_decorations(value.map(WindowDecorations::as_str));
+                self.current
+                    .change_and_save(|settings| settings.set_window_decorations(value))?;
             }
             Message::TransparentTitlebarChanged(value) => {
-                jfn_config::set_transparent_titlebar(value);
+                self.current
+                    .change_and_save(|settings| settings.set_transparent_titlebar(value))?;
             }
-            Message::HideScrollbarChanged(value) => jfn_config::set_hide_scrollbar(value),
+            Message::HideScrollbarChanged(value) => self
+                .current
+                .change_and_save(|settings| settings.set_hide_scrollbar(value))?,
             Message::DeviceNameEdited(value) => {
                 self.device_name = value;
-                return Outcome::None;
+                return Ok(Outcome::None);
             }
             Message::CommitDeviceName => {
-                self.commit_text(Message::CommitDeviceName);
-                return Outcome::None;
+                self.commit_text(&Message::CommitDeviceName)?;
+                return Ok(Outcome::None);
             }
-            Message::LogLevelChanged(value) => jfn_config::set_log_level(&value),
+            Message::LogLevelChanged(value) => self
+                .current
+                .change_and_save(|settings| settings.set_log_level(&value))?,
             Message::OpenMpvConfigDirectory => {
-                if let Some(lease) = jfn_platform_abi::try_lease() {
-                    lease.platform().open_path(&jfn_paths::mpv_home());
+                let opened = self
+                    .directories
+                    .mpv_home()
+                    .map_err(|error| PlatformError::new("mpv config directory", error))
+                    .and_then(|mpv_home| self.platform.platform().open_path(&mpv_home));
+                if let Err(error) = opened {
+                    self.platform.failed(error);
                 }
-                return Outcome::None;
+                return Ok(Outcome::None);
             }
             Message::ResetSavedServer => {
-                self.commit_text(Message::CommitAudioPassthrough);
-                self.commit_text(Message::CommitDeviceName);
-                jfn_config::set_server_url("");
-                jfn_config::settings_save();
-                return Outcome::ResetSavedServer;
+                self.commit_text(&Message::CommitAudioPassthrough)?;
+                self.commit_text(&Message::CommitDeviceName)?;
+                self.current
+                    .change_and_save(|settings| settings.set_server_url(""))?;
+                return Ok(Outcome::ResetSavedServer);
             }
         }
-        // Native settings are low-frequency user actions. Write synchronously
-        // so a restart immediately after changing a control cannot race the
-        // background save worker.
-        jfn_config::settings_save();
-        Outcome::None
+        Ok(Outcome::None)
     }
 
-    pub fn focus_target(&self) -> Option<Id> {
+    #[must_use]
+    pub const fn focus_target(&self) -> Option<Id> {
         Some(AUDIO_PASSTHROUGH_FIELD)
     }
 
     #[cfg(test)]
-    pub(crate) fn testing() -> Self {
+    pub(crate) fn testing(platform: PlatformLease) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let directories =
+            jfn_paths::Directories::new(Some(dir.path().into()), Some(dir.path().into()));
+        let settings = jfn_config::Settings::load(&directories).unwrap();
+        let writer = jfn_config::SettingsWriter::start(settings, |_| {}).unwrap();
         Self {
+            platform,
+            _test_directory: Some(dir),
+            current: writer.current(),
+            directories,
             audio_passthrough: String::new(),
             device_name: String::new(),
             device_name_default: "host".to_owned(),
@@ -347,7 +395,6 @@ impl Settings {
     }
 
     fn group<'a>(
-        &self,
         title: &'a str,
         controls: iced_widget::Column<Element<'a, Message, Theme, iced_wgpu::Renderer>>,
     ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
@@ -357,7 +404,6 @@ impl Settings {
     }
 
     fn setting<'a>(
-        &self,
         label: &'a str,
         control: Element<'a, Message, Theme, iced_wgpu::Renderer>,
         help: &'a str,
@@ -372,16 +418,14 @@ impl Settings {
     }
 
     fn selection<'a>(
-        &self,
         label: &'a str,
         control: Element<'a, Message, Theme, iced_wgpu::Renderer>,
         help: &'a str,
     ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
-        self.setting(label, control, help)
+        Self::setting(label, control, help)
     }
 
     fn toggle<'a>(
-        &self,
         id: Id,
         label: &'a str,
         value: bool,
@@ -400,12 +444,11 @@ impl Settings {
         .boxed()
     }
 
-    fn action<'a>(
-        &self,
+    fn action(
         id: Id,
-        label: &'a str,
+        label: &str,
         message: Message,
-    ) -> Element<'a, Message, Theme, iced_wgpu::Renderer> {
+    ) -> Element<'_, Message, Theme, iced_wgpu::Renderer> {
         controls::action(id, button(text(label)).on_press(message.clone()), message)
     }
 }
@@ -423,10 +466,6 @@ fn decoration_options(
         .collect()
 }
 
-fn transparent_titlebar_visible(display: DisplayBackend) -> bool {
-    display == DisplayBackend::MacOS
-}
-
 #[cfg(test)]
 fn control_order(display: DisplayBackend, decorations: bool, server: bool) -> Vec<Id> {
     let mut ids = vec![
@@ -439,7 +478,7 @@ fn control_order(display: DisplayBackend, decorations: bool, server: bool) -> Ve
     if decorations {
         ids.push(WINDOW_DECORATION_CONTROL);
     }
-    if transparent_titlebar_visible(display) {
+    if display == DisplayBackend::MacOS {
         ids.push(TRANSPARENT_TITLEBAR_CONTROL);
     }
     ids.extend([HIDE_SCROLLBAR_CONTROL, DEVICE_NAME_FIELD, LOG_LEVEL_CONTROL]);
@@ -472,7 +511,7 @@ fn log_level_label(value: &str) -> String {
     .to_owned()
 }
 
-fn decoration_label(value: &Option<WindowDecorations>) -> String {
+fn decoration_label(value: Option<WindowDecorations>) -> String {
     match value {
         None => "Auto",
         Some(WindowDecorations::Csd) => "In-app (client-side)",
@@ -489,10 +528,7 @@ mod tests {
 
     #[test]
     fn unset_hwdec_shows_the_mode_mpv_is_given() {
-        assert_eq!(
-            Settings::selected_hwdec(jfn_config::Hwdec::default()),
-            jfn_config::HWDEC_DEFAULT
-        );
+        assert_eq!(jfn_config::Hwdec::default().as_str(), "no");
     }
 
     #[test]
@@ -524,7 +560,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            choices.iter().map(decoration_label).collect::<Vec<_>>(),
+            choices
+                .iter()
+                .map(|value| decoration_label(*value))
+                .collect::<Vec<_>>(),
             [
                 "Auto",
                 "In-app (client-side)",
@@ -536,22 +575,17 @@ mod tests {
 
     #[test]
     fn unsupported_and_csd_only_omit_decorations() {
-        assert!(
+        assert_eq!(
             decoration_options(
                 false,
                 [WindowDecorations::Csd, WindowDecorations::Server].into_iter()
-            )
-            .is_empty()
+            ),
+            [] as [std::option::Option<jfn_platform_abi::WindowDecorations>; 0]
         );
-        assert!(decoration_options(true, [WindowDecorations::Csd].into_iter()).is_empty());
-    }
-
-    #[test]
-    fn transparent_titlebar_is_macos_only() {
-        assert!(transparent_titlebar_visible(DisplayBackend::MacOS));
-        assert!(!transparent_titlebar_visible(DisplayBackend::Wayland));
-        assert!(!transparent_titlebar_visible(DisplayBackend::X11));
-        assert!(!transparent_titlebar_visible(DisplayBackend::Windows));
+        assert_eq!(
+            decoration_options(true, [WindowDecorations::Csd].into_iter()),
+            [] as [std::option::Option<jfn_platform_abi::WindowDecorations>; 0]
+        );
     }
 
     #[test]
@@ -559,8 +593,8 @@ mod tests {
         assert_eq!(audio_channel_label(""), "Auto");
         assert_eq!(audio_channel_label("5.1"), "5.1 Surround");
         assert_eq!(log_level_label(""), "Default (Info)");
-        let settings = Settings::testing();
-        assert!(settings.audio_passthrough.is_empty());
+        let settings = Settings::testing(crate::fake_platform::lease(crate::fake_platform::gpu()));
+        assert_eq!(settings.audio_passthrough, "");
         assert_eq!(settings.focus_target(), Some(AUDIO_PASSTHROUGH_FIELD));
     }
 
@@ -615,10 +649,11 @@ mod tests {
 
     #[test]
     fn committing_device_name_preserves_the_whitespace_padded_draft() {
-        let mut settings = Settings::testing();
+        let mut settings =
+            Settings::testing(crate::fake_platform::lease(crate::fake_platform::gpu()));
         settings.device_name = "  living   room  ".to_owned();
 
-        settings.commit_text(Message::CommitDeviceName);
+        settings.commit_text(&Message::CommitDeviceName).unwrap();
 
         assert_eq!(settings.device_name, "  living   room  ");
     }
@@ -627,6 +662,10 @@ mod tests {
     fn display_copy_and_explicit_dismissal_are_stable() {
         assert_eq!(TITLE, "Settings");
         assert_eq!(CLOSE_LABEL, "Close Settings");
-        assert_eq!(Settings::testing().dismiss(), Outcome::Dismiss);
+        assert!(
+            Settings::testing(crate::fake_platform::lease(crate::fake_platform::gpu()))
+                .dismiss()
+                .is_ok()
+        );
     }
 }

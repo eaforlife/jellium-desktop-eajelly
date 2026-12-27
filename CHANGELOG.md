@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.2.8-eajelly
+
+- Updated the embedded browser and improved Linux video rendering, including NVIDIA playback on X11.
+- Windows now hosts video and picture-in-picture in the application window.
+- macOS releases now target Apple Silicon only. Intel users can keep using 3.2.7-eajelly.
+
 ## 3.2.7-eajelly
 
 - Integrated upstream platform, rendering, and playback updates.

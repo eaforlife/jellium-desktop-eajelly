@@ -1,39 +1,27 @@
 //! DirectComposition presenter.
 //!
-//! Every frame CEF produces is presented 1:1 under a composition visual. The
-//! composition target is the mpv HWND, so DWM clips a frame wider or taller
-//! than the window and a frame smaller than it leaves the window's own
-//! background beyond its edges. No frame is judged against a window size, and
-//! the renderer holds no size state at all: a mis-sized frame is a
-//! one-frame-old picture, corrected by the next paint after the window-changed
-//! wakeup resizes CEF.
+//! Every frame CEF produces is presented 1:1 under a composition visual whose
+//! target is the app's top-level HWND, composed above its child windows (mpv's
+//! embedded VO window among them). The renderer holds no size state: a mis-sized frame
+//! is corrected by the next paint after the window-changed wakeup resizes CEF.
 //!
-//! Should DWM's window clip ever prove insufficient, the fallback is
-//! `IDCompositionVisual::SetClip2` on the root visual, set to the client rect
-//! from `crate::window::client_extent`.
-//!
-//! Threading. `STATE` is the process's DirectComposition serialization point:
-//! every visual-tree call, every swapchain build, and every present happens
-//! under it, each entry point taking it exactly once. That is only sound
-//! while no window-message thread enters this module — `alloc`, `free`,
-//! `apply_stack`, `set_visibility`, `present` and the popup entry points all
-//! run on the CEF UI thread and are already serialized by it, leaving `init` and
-//! `cleanup` on the app main thread at the process edges as the sole
-//! cross-thread contention, where waiting out an in-flight `configure` costs
-//! nothing. The WndProc hook in `crate::platform` must therefore stay
-//! republish-only; routing any window message into the renderer would put a
-//! GPU wait in front of the window's message queue.
+//! Threading. Every visual-tree call, swapchain build and present happens under
+//! [`Renderer`]'s mutex, and each entry point takes it once. No window-message thread may
+//! enter this module: that would put a GPU wait in front of the window's
+//! message queue.
 
 mod device;
 mod layer;
 
 use std::ffi::c_int;
+use std::sync::Arc;
 
-use jfn_gpu_paint::{FrameSize, Pixels, WindowTarget};
+use jfn_gpu_paint::{FrameSize, Pixels, PresentFailed, WindowTarget};
 use jfn_platform_abi::{
-    Ack, Content, PaintFrame, Presented, SurfaceHandle, SurfaceSize, Unrepresentable, Visibility,
-    VisibilityCommit, WindowStateError,
+    Ack, Content, DetachError, PaintFrame, PlatformError, Presented, SurfaceHandle, SurfaceSize,
+    Unrepresentable, Visibility, VisibilityCommit, WindowStateError,
 };
+use jfn_playback::Shutdown;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
@@ -56,35 +44,34 @@ pub(crate) enum Part {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct SurfaceId(u64);
 
-/// One CEF surface. The only constructor builds both visuals, nests the popup
-/// under the content visual, and parents the content visual to the root, so
-/// an `Entry` that exists is a surface that is in the tree with its popup
-/// nested — neither is a rule the rest of the module has to keep.
+/// One CEF surface: a content visual parented to the root, with the popup
+/// visual nested under it.
 struct Entry {
     id: SurfaceId,
     content: Layer,
     popup: Layer,
-    /// Hidden entries are deliberately detached from the root visual. Keeping
-    /// them only invisible is not sufficient on every DComp driver: a cached
-    /// swapchain frame can remain visible after `SetVisible(false)`.
-    attached: bool,
 }
 
 impl Entry {
-    fn create(devices: &Devices, id: SurfaceId) -> windows_core::Result<Entry> {
+    fn create(
+        devices: &Devices,
+        id: SurfaceId,
+        overlay: jfn_platform_abi::Overlay,
+    ) -> windows_core::Result<Entry> {
         let content = devices.new_visual()?;
         let popup = devices.new_visual()?;
         unsafe {
             content.AddVisual(&popup, true, None::<&IDCompositionVisual>)?;
-            devices
-                .root()
-                .AddVisual(&content, true, None::<&IDCompositionVisual>)?;
+            devices.root().AddVisual(
+                &content,
+                overlay != jfn_platform_abi::Overlay::Shell,
+                None::<&IDCompositionVisual>,
+            )?;
         }
         Ok(Entry {
             id,
-            content: Layer::new(content),
-            popup: Layer::new(popup),
-            attached: true,
+            content: Layer::new(content, Arc::clone(devices.paint_device())),
+            popup: Layer::new(popup, Arc::clone(devices.paint_device())),
         })
     }
 
@@ -96,11 +83,21 @@ impl Entry {
     }
 
     /// Unparents the content visual from `root`; the popup goes with it.
-    fn unparent(&mut self, root: &IDCompositionVisual) {
-        unsafe {
-            let _ = root.RemoveVisual(self.content.visual());
-        }
+    fn unparent(&self, root: &IDCompositionVisual) -> windows_core::Result<()> {
+        unsafe { root.RemoveVisual(self.content.visual()) }
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RenderError {
+    #[error("DirectComposition: {0}")]
+    Composition(#[from] windows_core::Error),
+    #[error(transparent)]
+    Present(#[from] PresentFailed),
+    #[error("the frame carries no picture")]
+    NoPicture,
+    #[error("popup placement: {0}")]
+    Popup(#[from] PopupPlaceError),
 }
 
 struct Registry {
@@ -109,212 +106,234 @@ struct Registry {
     /// the root's child order.
     surfaces: Vec<Entry>,
     next_id: u64,
+    shutdown: Shutdown,
 }
 
 impl Registry {
-    const fn new() -> Registry {
-        Registry {
-            devices: None,
-            surfaces: Vec::new(),
-            next_id: 1,
-        }
-    }
-
     fn find_mut(&mut self, h: SurfaceHandle) -> Option<&mut Entry> {
         let id = h.id();
         self.surfaces.iter_mut().find(|e| e.id.0 == id)
     }
 
-    fn commit(&self) {
-        if let Some(devices) = self.devices.as_ref() {
-            devices.commit();
-        }
+    fn commit(&self) -> windows_core::Result<()> {
+        self.devices.as_ref().map_or(Ok(()), Devices::commit)
     }
 
-    fn commit_and_wait(&self) {
-        if let Some(devices) = self.devices.as_ref() {
-            devices.commit_and_wait();
-        }
+    fn fail(&self, error: RenderError) {
+        self.shutdown
+            .fail(PlatformError::new("overlay rendering", error));
     }
 }
 
-// SAFETY: `Registry` holds DirectComposition interface pointers, which COM
-// marks apartment-bound. DComp objects are in fact free-threaded (documented
-// "DirectComposition and multithreading": any thread may call them, the
-// device serializing internally), so moving them across threads is sound; the
-// mutual exclusion this module additionally relies on comes from `STATE`'s
-// Mutex plus the threading contract in the module doc — every entry point
-// takes the lock exactly once, and no window-message thread enters.
+// SAFETY: `Registry` holds DirectComposition interface pointers. DComp objects
+// are free-threaded, so moving them across threads is sound, and `Renderer`'s
+// mutex serializes every use.
 unsafe impl Send for Registry {}
 
-static STATE: Mutex<Registry> = Mutex::new(Registry::new());
+/// The overlay surfaces and the DirectComposition objects they are shown with.
+pub(crate) struct Renderer(Mutex<Registry>);
 
-/// Build the DComp device, HWND target, and root visual. Partial device state
-/// is dropped on failure; errors retain the native operation's cause.
-pub(crate) fn init(hwnd: HWND) -> Result<(), jfn_platform_abi::PlatformInitError> {
-    use jfn_platform_abi::PlatformInitError as Error;
-    if !jfn_gpu_paint::any_adapter() {
-        return Err(Error::backend(
-            "DirectComposition adapter selection",
-            "no usable GPU adapter",
-        ));
+impl Renderer {
+    pub(crate) const fn new(shutdown: Shutdown) -> Renderer {
+        Renderer(Mutex::new(Registry {
+            devices: None,
+            surfaces: Vec::new(),
+            next_id: 1,
+            shutdown,
+        }))
     }
-    let mut st = STATE.lock();
-    if st.devices.is_some() {
-        return Err(Error::backend(
-            "DirectComposition initialization",
-            "already initialized",
-        ));
-    }
-    st.devices = Some(
-        Devices::create(hwnd)
-            .map_err(|e| Error::backend("DirectComposition device creation", e))?,
-    );
-    Ok(())
-}
 
-/// Point the composition target at a replacement mpv VO window. The visual
-/// tree and surfaces are kept; only the HWND target is recreated.
-pub(crate) fn rebind(hwnd: HWND) -> windows_core::Result<()> {
-    if let Some(devices) = STATE.lock().devices.as_mut() {
-        devices.rebind(hwnd)?;
-    }
-    Ok(())
-}
-
-/// Drop every remaining surface, then the devices. Runs after the WndProc
-/// hook is unhooked and the input thread is joined.
-pub(crate) fn cleanup() {
-    let mut st = STATE.lock();
-    let Registry {
-        devices, surfaces, ..
-    } = &mut *st;
-    if let Some(devices) = devices.as_ref() {
-        for entry in surfaces.iter_mut() {
-            entry.unparent(devices.root());
+    /// Build the DComp device, the target for the top-level `hwnd` (composed
+    /// above its child windows), and root visual, and take the
+    /// process's wgpu device `gpu` for every layer's swapchain. Partial device
+    /// state is dropped on failure; errors retain the native operation's cause.
+    pub(crate) fn init(
+        &self,
+        hwnd: HWND,
+        gpu: Arc<jfn_gpu_paint::Surfaces>,
+    ) -> Result<(), jfn_platform_abi::PlatformInitError> {
+        use jfn_platform_abi::PlatformInitError as Error;
+        let mut st = self.0.lock();
+        if st.devices.is_some() {
+            return Err(Error::backend(
+                "DirectComposition initialization",
+                "already initialized",
+            ));
         }
+        st.devices = Some(
+            Devices::create(hwnd, gpu)
+                .map_err(|e| Error::backend("DirectComposition device creation", e))?,
+        );
+        Ok(())
     }
-    surfaces.clear();
-    st.commit();
-    st.devices = None;
-}
 
-/// Allocate a surface: a content visual parented on top of the root and a
-/// popup visual nested under it.
-pub(crate) fn alloc() -> SurfaceHandle {
-    let mut st = STATE.lock();
-    let id = SurfaceId(st.next_id);
-    let Some(devices) = st.devices.as_ref() else {
-        return SurfaceHandle::NONE;
-    };
-    let entry = match Entry::create(devices, id) {
-        Ok(entry) => entry,
-        Err(e) => {
-            tracing::error!(target: "platform", "surface creation failed: {e:?}");
-            return SurfaceHandle::NONE;
-        }
-    };
-    devices.commit();
-    st.next_id += 1;
-    st.surfaces.push(entry);
-    SurfaceHandle::from_id(id.0)
-}
-
-/// Unparent and drop a surface, its visuals and its painters.
-pub(crate) fn free(h: SurfaceHandle) {
-    let mut st = STATE.lock();
-    let id = h.id();
-    let Some(pos) = st.surfaces.iter().position(|e| e.id.0 == id) else {
-        return;
-    };
-    let mut entry = st.surfaces.remove(pos);
-    if let Some(devices) = st.devices.as_ref() {
-        entry.unparent(devices.root());
-        devices.commit();
+    /// Drop every remaining surface, then the devices. Runs after the
+    /// window-changed notifier has stopped; the window itself outlives this.
+    pub(crate) fn cleanup(&self) -> Result<(), DetachError> {
+        let mut st = self.0.lock();
+        let removed = st.devices.as_ref().map_or(Ok(()), |devices| unsafe {
+            devices.root().RemoveAllVisuals()
+        });
+        st.surfaces.clear();
+        let committed = st.commit();
+        st.devices = None;
+        DetachError::first([
+            removed.map_err(|e| DetachError::new("DirectComposition visuals", e)),
+            committed.map_err(|e| DetachError::new("DirectComposition commit", e)),
+        ])
     }
-}
 
-/// Reparent the attached entries in their current bottom-to-top order. A
-/// detached entry is intentionally absent from the DComp tree until it is
-/// shown again, which prevents a previously presented frame from surviving a
-/// modal close.
-fn apply_attached_stack(
-    root: &IDCompositionVisual,
-    entries: &[Entry],
-) -> windows::core::Result<()> {
-    let mut first_failure = None;
-    unsafe {
-        for entry in entries {
-            let _ = root.RemoveVisual(entry.content.visual());
+    pub(crate) fn alloc(
+        &self,
+        overlay: jfn_platform_abi::Overlay,
+    ) -> Result<SurfaceHandle, jfn_platform_abi::AllocError> {
+        let mut st = self.0.lock();
+        let id = SurfaceId(st.next_id);
+        let devices = st
+            .devices
+            .as_ref()
+            .ok_or(jfn_platform_abi::AllocError::Uninitialized)?;
+        let entry =
+            Entry::create(devices, id, overlay).map_err(jfn_platform_abi::AllocError::backend)?;
+        devices
+            .commit()
+            .map_err(jfn_platform_abi::AllocError::backend)?;
+        st.next_id += 1;
+        st.surfaces.push(entry);
+        drop(st);
+        let s = SurfaceHandle::from_id(id.0);
+        let _applied = self.set_visibility(s, Visibility::Hidden);
+        Ok(s)
+    }
+
+    /// Unparent and drop a surface, its visuals and its painters.
+    pub(crate) fn free(&self, h: SurfaceHandle) -> Result<(), DetachError> {
+        let mut st = self.0.lock();
+        let id = h.id();
+        let Some(pos) = st.surfaces.iter().position(|e| e.id.0 == id) else {
+            return Ok(());
+        };
+        let entry = st.surfaces.remove(pos);
+        let Some(devices) = st.devices.as_ref() else {
+            return Ok(());
+        };
+        DetachError::first([
+            entry
+                .unparent(devices.root())
+                .map_err(|e| DetachError::new("DirectComposition surface", e)),
+            devices
+                .commit()
+                .map_err(|e| DetachError::new("DirectComposition commit", e)),
+        ])
+    }
+
+    /// Set a surface's content visual to `visibility`, publish it, and wait for
+    /// the composition engine to process the commit. Nothing here moves the visual
+    /// or touches its content binding.
+    pub(crate) fn set_visibility(
+        &self,
+        h: SurfaceHandle,
+        visibility: Visibility,
+    ) -> VisibilityCommit {
+        let mut st = self.0.lock();
+        let applied = st
+            .find_mut(h)
+            .map_or(Ok(()), |entry| {
+                entry.content.set_visible(visibility.is_shown())
+            })
+            .and_then(|()| st.devices.as_ref().map_or(Ok(()), Devices::commit_and_wait));
+        if let Err(e) = applied {
+            st.fail(e.into());
         }
-        let mut prev: Option<&IDCompositionVisual> = None;
-        for entry in entries.iter().filter(|entry| entry.attached) {
-            let visual = entry.content.visual();
-            let placed = match prev {
-                Some(prev) => root.AddVisual(visual, true, prev),
-                None => root.AddVisual(visual, false, None::<&IDCompositionVisual>),
-            };
-            match placed {
-                Ok(()) => prev = Some(visual),
-                Err(e) => {
-                    first_failure.get_or_insert(e);
-                }
+        VisibilityCommit::issued(visibility, Ack::immediate())
+    }
+
+    /// Present one frame to `part`. The frame comes back undischarged when the
+    /// surface is gone, the caller presents to it directly, or the frame did not
+    /// reach the swapchain.
+    pub(crate) fn present<'a>(
+        &self,
+        h: SurfaceHandle,
+        part: Part,
+        frame: PaintFrame<'a>,
+    ) -> Result<Presented, PaintFrame<'a>> {
+        let mut st = self.0.lock();
+        match present_content(&mut st, h, part, frame.content()) {
+            Ok(Some(())) => Ok(frame.present(|_content| Presented::issued())),
+            // The surface is fine and the frame never entered a commit stream, so
+            // its producer owes the successor.
+            Ok(None) | Err(RenderError::Present(PresentFailed::Deferred(_))) => Err(frame),
+            Err(e) => {
+                st.fail(e);
+                Err(frame)
             }
         }
     }
-    first_failure.map_or(Ok(()), Err)
-}
 
-/// Apply the whole z-order to the root's children, bottom-to-top. Live
-/// surfaces `ordered` does not name keep their relative order above those it
-/// does, so every live surface stays parented. Video needs no placing: the
-/// composition target is mpv's own HWND, so every visual is above it.
-pub(crate) fn apply_stack(ordered: &[SurfaceHandle]) -> windows::core::Result<()> {
-    let mut st = STATE.lock();
-    let Registry {
-        devices, surfaces, ..
-    } = &mut *st;
-    let Some(root) = devices.as_ref().map(Devices::root) else {
-        return Ok(());
-    };
-    let rank = |e: &Entry| ordered.iter().position(|h| h.id() == e.id.0);
-
-    let (mut named, mut unnamed): (Vec<Entry>, Vec<Entry>) = std::mem::take(surfaces)
-        .into_iter()
-        .partition(|e| rank(e).is_some());
-    named.sort_by_key(|e| rank(e).unwrap_or(usize::MAX));
-    named.append(&mut unnamed);
-
-    *surfaces = named;
-    let result = apply_attached_stack(root, surfaces);
-    st.commit();
-    result
-}
-
-/// Set a surface's content visual to `visibility`, attach or detach it from
-/// the root, publish it, and wait for the composition engine to process the
-/// commit. Detaching a hidden visual is the hard boundary that prevents stale
-/// shell frames from covering an otherwise interactive web layer.
-pub(crate) fn set_visibility(h: SurfaceHandle, visibility: Visibility) -> VisibilityCommit {
-    let mut st = STATE.lock();
-    let Registry {
-        devices, surfaces, ..
-    } = &mut *st;
-    let Some(root) = devices.as_ref().map(Devices::root) else {
-        return VisibilityCommit::issued(visibility, Ack::immediate());
-    };
-    let shown = visibility.is_shown();
-    let mut changed = false;
-    if let Some(entry) = surfaces.iter_mut().find(|entry| entry.id.0 == h.id()) {
-        changed = entry.attached != shown;
-        entry.attached = shown;
-        entry.content.set_visible(shown);
+    pub(crate) fn resize(&self, h: SurfaceHandle, _size: SurfaceSize) {
+        let mut st = self.0.lock();
+        let Some(entry) = st.find_mut(h) else {
+            return;
+        };
+        let placed = entry
+            .content
+            .set_offset(0.0, 0.0)
+            .and_then(|()| st.commit());
+        if let Err(e) = placed {
+            st.fail(e.into());
+        }
     }
-    if changed && let Err(error) = apply_attached_stack(root, surfaces) {
-        tracing::error!(target: "platform", "apply_stack failed: {error:?}");
+
+    /// The content `IDCompositionVisual` for `h`.
+    ///
+    /// The first call marks the surface external: its [`Layer`] builds no painter
+    /// and drops every present.
+    pub(crate) fn window_target(&self, h: SurfaceHandle) -> Option<WindowTarget> {
+        let mut st = self.0.lock();
+        st.find_mut(h)?.content.window_target()
     }
-    st.commit_and_wait();
-    VisibilityCommit::issued(visibility, Ack::immediate())
+
+    /// Place the popup visual at `x`, `y` — logical pixels inside the owning
+    /// surface, at the window's `scale`. The popup shows itself with its first frame.
+    pub(crate) fn popup_show(
+        &self,
+        h: SurfaceHandle,
+        scale: Result<jfn_platform_abi::Scale, WindowStateError>,
+        x: c_int,
+        y: c_int,
+    ) {
+        let mut st = self.0.lock();
+        let offset = scale
+            .map_err(PopupPlaceError::from)
+            .and_then(|scale| Ok((scale.to_physical(x)?, scale.to_physical(y)?)));
+        let (px, py) = match offset {
+            Ok(offset) => offset,
+            Err(e) => return st.fail(e.into()),
+        };
+        let Some(entry) = st.find_mut(h) else {
+            return;
+        };
+        let placed = entry
+            .popup
+            .set_offset(px as f32, py as f32)
+            .and_then(|()| st.commit());
+        if let Err(e) = placed {
+            st.fail(e.into());
+        }
+    }
+
+    /// Detach the popup visual's content, so reopening it cannot flash the frame
+    /// it was closed with.
+    pub(crate) fn popup_hide(&self, h: SurfaceHandle) {
+        let mut st = self.0.lock();
+        let Some(entry) = st.find_mut(h) else {
+            return;
+        };
+        let hidden = entry.popup.detach().and_then(|()| st.commit());
+        if let Err(e) = hidden {
+            st.fail(e.into());
+        }
+    }
 }
 
 /// The extent a frame's content asks the swapchain for, or `None` when the
@@ -330,67 +349,42 @@ fn frame_extent(content: &Content<'_>) -> Option<FrameSize> {
     }
 }
 
-/// Present one frame to `part`. The frame comes back undischarged when the
-/// surface is gone, the content carries no picture, or the layer has no
-/// swapchain to take it.
-pub(crate) fn present<'a>(
+fn present_content(
+    st: &mut Registry,
     h: SurfaceHandle,
     part: Part,
-    frame: PaintFrame<'a>,
-) -> Result<Presented, PaintFrame<'a>> {
-    let mut st = STATE.lock();
+    content: &Content<'_>,
+) -> Result<Option<()>, RenderError> {
     if st.devices.is_none() {
-        return Err(frame);
+        return Ok(None);
     }
-    let Some(size) = frame_extent(frame.content()) else {
-        return Err(frame);
+    let Some(entry) = st.find_mut(h) else {
+        return Ok(None);
     };
-    let (presented, needs_commit) = {
-        let Some(entry) = st.find_mut(h) else {
-            return Err(frame);
-        };
-        let layer = entry.layer_mut(part);
-        if !layer.ready(size) {
-            return Err(frame);
-        }
-        let presented = match frame.content() {
-            Content::Accelerated(tex) => layer.present_shared(tex),
-            Content::Software { pixels, dirty, .. } => layer.present_pixels(Pixels {
+    let size = frame_extent(content).ok_or(RenderError::NoPicture)?;
+    let Some(painter) = entry
+        .layer_mut(part)
+        .painter(size)
+        .map_err(PresentFailed::from)?
+    else {
+        return Ok(None);
+    };
+    match content {
+        Content::Accelerated(tex) => painter.present_shared(tex, || {}),
+        Content::Software { pixels, dirty, .. } => painter.present_pixels(
+            &Pixels {
                 size,
                 stride: size.w as u32 * 4,
                 bgra: pixels,
                 dirty,
-            }),
-        };
-        (presented, layer.take_needs_commit())
-    };
-    if needs_commit {
-        st.commit();
+            },
+            || {},
+        ),
+    }?;
+    if painter.take_configured() {
+        st.commit()?;
     }
-    if !presented {
-        // The surface is fine and the frame never entered a commit stream, so
-        // its producer owes the successor.
-        return Err(frame);
-    }
-    Ok(frame.present(|_content| Presented::issued()))
-}
-
-pub(crate) fn resize(h: SurfaceHandle, _size: SurfaceSize) {
-    let mut st = STATE.lock();
-    let Some(entry) = st.find_mut(h) else {
-        return;
-    };
-    entry.content.set_offset(0.0, 0.0);
-    st.commit();
-}
-
-/// The content `IDCompositionVisual` for `h`.
-///
-/// The first call marks the surface external: its [`Layer`] builds no painter
-/// and drops every present.
-pub(crate) fn window_target(h: SurfaceHandle) -> Option<WindowTarget> {
-    let mut st = STATE.lock();
-    st.find_mut(h)?.content.window_target()
+    Ok(Some(()))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, thiserror::Error)]
@@ -399,30 +393,4 @@ pub(crate) enum PopupPlaceError {
     Scale(#[from] WindowStateError),
     #[error(transparent)]
     Offset(#[from] Unrepresentable),
-}
-
-/// Place the popup visual at `x`, `y` — logical pixels inside the owning
-/// surface. The popup shows itself with its first frame.
-pub(crate) fn popup_show(h: SurfaceHandle, x: c_int, y: c_int) -> Result<(), PopupPlaceError> {
-    let scale = crate::platform::win_get_scale()?;
-    let px = scale.to_physical(x)?;
-    let py = scale.to_physical(y)?;
-    let mut st = STATE.lock();
-    let Some(entry) = st.find_mut(h) else {
-        return Ok(());
-    };
-    entry.popup.set_offset(px as f32, py as f32);
-    st.commit();
-    Ok(())
-}
-
-/// Detach the popup visual's content, so reopening it cannot flash the frame
-/// it was closed with.
-pub(crate) fn popup_hide(h: SurfaceHandle) {
-    let mut st = STATE.lock();
-    let Some(entry) = st.find_mut(h) else {
-        return;
-    };
-    entry.popup.detach();
-    st.commit();
 }

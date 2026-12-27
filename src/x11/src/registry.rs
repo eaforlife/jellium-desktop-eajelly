@@ -1,4 +1,4 @@
-//! Owned surface arena, capability newtypes, and the geometry-command queue.
+//! Owned surface arena and capability newtypes.
 //!
 //! # Ownership
 //!
@@ -9,28 +9,30 @@
 //!   destroy. Held only by the geometry thread (see [`crate::geometry`]); it is
 //!   the sole writer of overlay structure. Its ops run on the geometry
 //!   connection.
-//! - [`ContentSurface`] — pixel upload only (SHM PutImage / GPU present). Moved
+//! - [`ContentSurface`] — pixel upload only (SHM `PutImage` / GPU present). Moved
 //!   into the surface's [`OverlayActor`]; it CANNOT configure geometry.
 //!
 //! The shared [`SurfaceRegistry`] is a generational arena keyed by
 //! [`SurfaceId`]; a freed slot's id can never resolve to its reused successor
-//! (slotmap generation check). CEF-facing ops update desired/content state and
-//! enqueue a [`GeometryCommand`]; the geometry thread is the sole consumer.
+//! (slotmap generation check). CEF-facing ops update desired/content state in
+//! [`Overlays`] and request a resync; the geometry thread is the sole consumer.
 
-use std::ffi::c_int;
-use std::sync::OnceLock;
+use std::sync::Arc;
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use slotmap::{Key, KeyData, SlotMap, new_key_type};
+use tokio::sync::{Notify, watch};
+use x11rb::errors::ConnectionError;
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, Gcontext, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
-use jfn_platform_abi::{SurfaceHandle, Visibility};
+use jfn_color::Rgb;
+use jfn_platform_abi::{Overlay, SurfaceHandle, Visibility};
 
 use crate::overlay_actor::OverlayActor;
+use crate::x11_state::PaintServices;
 
 new_key_type! {
     /// Opaque generational id for one overlay surface. Packs into the ABI
@@ -51,58 +53,80 @@ impl SurfaceId {
 /// Structure capability over one overlay window. Held by the geometry thread;
 /// every method runs on the geometry connection. This is the ONLY type that may
 /// issue `configure_window` / map / unmap against an overlay.
-pub(crate) struct StructureSurface {
+pub struct StructureSurface {
     window: Window,
 }
 
 impl StructureSurface {
-    pub(crate) fn window(&self) -> Window {
+    pub(crate) const fn window(&self) -> Window {
         self.window
     }
 
     /// Place + size in one request so the overlay never lands at a mismatched
     /// intermediate rect between two separate configures.
-    pub(crate) fn place_and_size(&self, conn: &RustConnection, x: i32, y: i32, w: i32, h: i32) {
+    pub(crate) fn place_and_size(
+        &self,
+        conn: &RustConnection,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) -> Result<(), ConnectionError> {
         let aux = ConfigureWindowAux::new()
             .x(x)
             .y(y)
-            .width(w.max(1) as u32)
-            .height(h.max(1) as u32);
-        let _ = conn.configure_window(self.window, &aux);
+            .width(w.max(1).cast_unsigned())
+            .height(h.max(1).cast_unsigned());
+        conn.configure_window(self.window, &aux)?;
+        Ok(())
     }
 
-    pub(crate) fn map(&self, conn: &RustConnection) {
-        let _ = conn.map_window(self.window);
+    pub(crate) fn map(&self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        conn.map_window(self.window)?;
+        Ok(())
     }
 
-    pub(crate) fn unmap(&self, conn: &RustConnection) {
-        let _ = conn.unmap_window(self.window);
+    pub(crate) fn unmap(&self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        conn.unmap_window(self.window)?;
+        Ok(())
     }
 
     /// Stack this window immediately above `sibling`.
-    pub(crate) fn restack_above(&self, conn: &RustConnection, sibling: Window) {
+    pub(crate) fn restack_above(
+        &self,
+        conn: &RustConnection,
+        sibling: Window,
+    ) -> Result<(), ConnectionError> {
         let aux = ConfigureWindowAux::new()
             .sibling(sibling)
             .stack_mode(StackMode::ABOVE);
-        let _ = conn.configure_window(self.window, &aux);
+        conn.configure_window(self.window, &aux)?;
+        Ok(())
     }
 
     /// Raise to the top of the stack (no sibling).
-    pub(crate) fn raise(&self, conn: &RustConnection) {
+    pub(crate) fn raise(&self, conn: &RustConnection) -> Result<(), ConnectionError> {
         let aux = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
-        let _ = conn.configure_window(self.window, &aux);
+        conn.configure_window(self.window, &aux)?;
+        Ok(())
     }
 
-    pub(crate) fn set_override_redirect(&self, conn: &RustConnection, v: bool) {
-        let _ = conn.unmap_window(self.window);
+    pub(crate) fn set_override_redirect(
+        &self,
+        conn: &RustConnection,
+        v: bool,
+    ) -> Result<(), ConnectionError> {
+        conn.unmap_window(self.window)?;
         let aux = ChangeWindowAttributesAux::new().override_redirect(u32::from(v));
-        let _ = conn.change_window_attributes(self.window, &aux);
+        conn.change_window_attributes(self.window, &aux)?;
+        Ok(())
     }
 
     /// Destroy the window. Consumes the handle so structure teardown happens
     /// exactly once.
-    pub(crate) fn destroy(self, conn: &RustConnection) {
-        let _ = conn.destroy_window(self.window);
+    pub(crate) fn destroy(self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        conn.destroy_window(self.window)?;
+        Ok(())
     }
 }
 
@@ -110,7 +134,7 @@ impl StructureSurface {
 /// pixel upload only. Exposes the raw ids the SHM/GPU present paths need but no
 /// structure op — the sole-writer grep guard (see the test at the bottom of
 /// [`crate::geometry`]) asserts no `configure_window` reaches a content module.
-pub(crate) struct ContentSurface {
+pub struct ContentSurface {
     window: Window,
     gc: Gcontext,
 }
@@ -119,43 +143,53 @@ pub(crate) struct ContentSurface {
 unsafe impl Send for ContentSurface {}
 
 impl ContentSurface {
-    pub(crate) fn window(&self) -> Window {
+    pub(crate) const fn window(&self) -> Window {
         self.window
     }
 
-    pub(crate) fn gc(&self) -> Gcontext {
+    pub(crate) const fn gc(&self) -> Gcontext {
         self.gc
     }
 
     /// Free the GC on the content connection. Called from the actor's teardown.
-    pub(crate) fn free_gc(&self, conn: &RustConnection) {
-        let _ = conn.free_gc(self.gc);
+    pub(crate) fn free_gc(&self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        conn.free_gc(self.gc)?;
+        Ok(())
     }
 }
 
 /// Build both capability handles from a freshly-created window + GC. This is
 /// the single split point; no caller retains the raw `(window, gc)` pair.
-pub(crate) fn split_capabilities(
+pub const fn split_capabilities(
     window: Window,
     gc: Gcontext,
 ) -> (StructureSurface, ContentSurface) {
     (StructureSurface { window }, ContentSurface { window, gc })
 }
 
-/// Per-surface shared record. Holds the content actor; structure state —
-/// including the surface's one visibility value — lives on the geometry thread.
-pub(crate) struct SurfaceRecord {
+/// Who puts pixels into a surface's window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presenter {
+    /// The surface's content actor.
+    Actor,
+    /// The holder of the target `Platform::surface_window_target` gave out.
+    /// The geometry thread gives the window an empty `XShape` input region and
+    /// issues no `GrabButton` on it.
+    TargetHolder,
+}
+
+pub struct SurfaceRecord {
     pub(crate) actor: OverlayActor,
-    /// Set by `Platform::surface_window_target`. The geometry thread gives an
-    /// external window an empty XShape input region and issues no `GrabButton`
-    /// on it, and its actor drops every present.
-    pub(crate) external: bool,
+    pub(crate) paint: Arc<PaintServices>,
+    pub(crate) overlay: Overlay,
+    pub(crate) visibility: Visibility,
+    pub(crate) presenter: Presenter,
     pub(crate) window: Option<Window>,
     pub(crate) target_ready: Vec<Box<dyn FnOnce() + Send>>,
     pub(crate) top_physical: i32,
 }
 
-pub(crate) struct SurfaceRegistry {
+pub struct SurfaceRegistry {
     surfaces: SlotMap<SurfaceId, SurfaceRecord>,
 }
 
@@ -183,117 +217,98 @@ impl SurfaceRegistry {
         self.surfaces.remove(id)
     }
 
-    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (SurfaceId, SurfaceRecord)> + '_ {
-        self.surfaces.drain()
+    pub(crate) fn overlays(&self) -> Vec<(SurfaceId, Overlay, Arc<PaintServices>)> {
+        self.surfaces
+            .iter()
+            .map(|(id, record)| (id, record.overlay, Arc::clone(&record.paint)))
+            .collect()
+    }
+
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = SurfaceRecord> + use<> {
+        std::mem::take(&mut self.surfaces)
+            .into_iter()
+            .map(|(_, record)| record)
     }
 }
 
-static REGISTRY: OnceLock<Mutex<SurfaceRegistry>> = OnceLock::new();
-
-pub(crate) fn registry() -> &'static Mutex<SurfaceRegistry> {
-    REGISTRY.get_or_init(|| Mutex::new(SurfaceRegistry::new()))
+pub struct Overlays {
+    surfaces: Mutex<SurfaceRegistry>,
+    requested: Mutex<u64>,
+    applied: watch::Sender<u64>,
+    resync: Notify,
+    theme_color: watch::Sender<watch::Receiver<Rgb>>,
 }
 
-/// Commands the geometry thread executes as the sole structure writer. Every
-/// CEF-facing structure op enqueues one and wakes the geometry thread; there is
-/// no timer.
-pub(crate) enum GeometryCommand {
-    /// Create the window for a reserved id and hand its [`ContentSurface`] to
-    /// the actor. The surface is born at `initial`.
-    Create { id: SurfaceId, initial: Visibility },
-    /// Destroy the window for a freed id (its actor is already stopped).
-    Destroy { id: SurfaceId },
-    /// Set the surface's visibility (the FSM folds it into map/unmap).
-    SetVisibility {
-        id: SurfaceId,
-        visibility: Visibility,
-    },
-    /// Replace the bottom-to-top overlay z-order.
-    SetOrder { ids: Vec<SurfaceId> },
-    /// Reserve `top_physical` pixels at the top of the window for the shell
-    /// overlay; the surface is placed and sized below them.
-    SetTopInset { id: SurfaceId, top_physical: c_int },
-    /// Mark a surface externally presented: empty input region, no grab.
-    SetExternal { id: SurfaceId },
-}
-
-static QUEUE: OnceLock<Sender<GeometryCommand>> = OnceLock::new();
-static QUEUE_RX: OnceLock<Receiver<GeometryCommand>> = OnceLock::new();
-
-/// Serializes ticket minting against the geometry thread's drain so that every
-/// command counted by a drain's mark was already sent when the drain ran.
-struct Fence {
-    seq: Mutex<Seq>,
-    applied: Condvar,
-}
-
-struct Seq {
-    /// Tickets minted so far.
-    next: u64,
-    /// Highest ticket the geometry thread has applied and round-tripped.
-    applied: u64,
-}
-
-static FENCE: Fence = Fence {
-    seq: Mutex::new(Seq {
-        next: 0,
-        applied: 0,
-    }),
-    applied: Condvar::new(),
-};
-
-/// Install the command channel. Called once as the geometry thread starts.
-pub(crate) fn install_command_channel() {
-    let (tx, rx) = unbounded();
-    let _ = QUEUE.set(tx);
-    let _ = QUEUE_RX.set(rx);
-}
-
-/// Enqueue a command and wake the geometry thread, returning the ticket
-/// [`wait_applied`] waits on. `None` before the channel exists (pre-boot) or
-/// after teardown, where nothing will ever apply the command.
-pub(crate) fn enqueue(cmd: GeometryCommand) -> Option<u64> {
-    let tx = QUEUE.get()?;
-    let ticket = {
-        let mut seq = FENCE.seq.lock();
-        seq.next += 1;
-        if tx.send(cmd).is_err() {
-            return None;
+impl Overlays {
+    pub(crate) fn new() -> Self {
+        Self {
+            surfaces: Mutex::new(SurfaceRegistry::new()),
+            requested: Mutex::new(0),
+            applied: watch::Sender::new(0),
+            resync: Notify::new(),
+            theme_color: watch::Sender::new(watch::channel(Rgb::from_packed(0)).1),
         }
-        seq.next
-    };
-    crate::geometry::request_resync();
-    Some(ticket)
-}
-
-/// Drain all pending commands, with the mark covering every ticket minted so
-/// far. Called only by the geometry thread on wake.
-pub(crate) fn drain_commands() -> (Vec<GeometryCommand>, u64) {
-    let Some(rx) = QUEUE_RX.get() else {
-        return (Vec::new(), 0);
-    };
-    let seq = FENCE.seq.lock();
-    let mark = seq.next;
-    let cmds: Vec<GeometryCommand> = rx.try_iter().collect();
-    drop(seq);
-    (cmds, mark)
-}
-
-/// Announce that every ticket up to `mark` has been applied and round-tripped.
-/// Called only by the geometry thread.
-pub(crate) fn publish_applied(mark: u64) {
-    let mut seq = FENCE.seq.lock();
-    if mark > seq.applied {
-        seq.applied = mark;
-        FENCE.applied.notify_all();
     }
-}
 
-/// Block until the geometry thread has applied `ticket`.
-pub(crate) fn wait_applied(ticket: u64) {
-    let mut seq = FENCE.seq.lock();
-    while seq.applied < ticket {
-        FENCE.applied.wait(&mut seq);
+    pub(crate) const fn surfaces(&self) -> &Mutex<SurfaceRegistry> {
+        &self.surfaces
+    }
+
+    pub(crate) fn request_resync(&self) -> u64 {
+        let ticket = {
+            let mut requested = self.requested.lock();
+            *requested += 1;
+            *requested
+        };
+        self.resync.notify_one();
+        ticket
+    }
+
+    pub(crate) async fn resync_requested(&self) {
+        self.resync.notified().await;
+    }
+
+    pub(crate) fn requested(&self) -> u64 {
+        *self.requested.lock()
+    }
+
+    /// Announce that every ticket up to `mark` has been applied and round-tripped.
+    /// Called only by the geometry thread.
+    pub(crate) fn publish_applied(&self, mark: u64) {
+        self.applied.send_if_modified(|applied| {
+            if mark > *applied {
+                *applied = mark;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Resolves once the geometry thread has applied `ticket`.
+    ///
+    /// The requester awaits it on the runtime it already runs on. The receiver
+    /// reads the mark current at the time it asks, so a mark published before or
+    /// during the subscription is never missed.
+    pub(crate) fn applied(&self, ticket: u64) -> impl Future<Output = ()> + Send + use<> {
+        let mut applied = self.applied.subscribe();
+        async move {
+            while *applied.borrow_and_update() < ticket {
+                if applied.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn follow_theme_color(&self, theme_color: watch::Receiver<Rgb>) {
+        self.theme_color.send_replace(theme_color);
+    }
+
+    pub(crate) fn followed_theme_color(&self) -> watch::Receiver<watch::Receiver<Rgb>> {
+        let mut followed = self.theme_color.subscribe();
+        followed.mark_changed();
+        followed
     }
 }
 
@@ -306,7 +321,6 @@ mod tests {
         let mut sm: SlotMap<SurfaceId, u32> = SlotMap::with_key();
         let id = sm.insert(7);
         let handle = id.to_handle();
-        assert!(!handle.is_none());
         assert_eq!(SurfaceId::from_handle(handle), id);
     }
 

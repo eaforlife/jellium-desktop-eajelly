@@ -4,6 +4,8 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+#[cfg(target_os = "macos")]
+use crate::cef_bool::{CefBool, Refused};
 use crate::version::{CefVersion, VersionError};
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +26,8 @@ pub enum LoadError {
     InvalidPath(std::path::PathBuf),
     #[error("failed to load CEF framework {0}")]
     Framework(std::path::PathBuf),
+    #[error("the loaded CEF does not support API version {0}")]
+    ApiVersion(std::ffi::c_int),
     #[error("CEF version discovery: {0}")]
     Version(#[from] VersionError),
 }
@@ -32,7 +36,7 @@ pub enum LoadError {
 ///
 /// The library stays loaded until process exit: CEF's global thunk table and
 /// native reference-counted objects can outlive application teardown. Dropping
-/// this handle neither unloads the library nor calls CefShutdown.
+/// this handle neither unloads the library nor calls `CefShutdown`.
 ///
 /// ```compile_fail
 /// fn move_to_worker(runtime: jfn_cef::LoadedCef) {
@@ -46,13 +50,16 @@ pub struct LoadedCef {
 }
 
 /// Only this module constructs proof that native entry points are available.
-pub(crate) struct LibraryLoaded {
+pub struct LibraryLoaded {
     _private: (),
 }
 
 static CLAIMED: OnceLock<()> = OnceLock::new();
 
 impl LoadedCef {
+    /// # Errors
+    /// Fails when CEF is loaded off the main thread or twice, its framework
+    /// cannot be located or loaded, or its version cannot be discovered.
     pub fn load() -> Result<Self, LoadError> {
         #[cfg(target_os = "macos")]
         {
@@ -75,7 +82,7 @@ impl LoadedCef {
             CLAIMED
                 .set(())
                 .map_err(|()| LoadError::BootstrapAlreadyClaimed)?;
-            Self::from_library(LibraryLoaded { _private: () })
+            Self::from_library(&LibraryLoaded { _private: () })
         }
     }
 
@@ -87,8 +94,9 @@ impl LoadedCef {
         unsafe extern "C" {
             fn pthread_main_np() -> std::ffi::c_int;
         }
+        const NOT_THE_MAIN_THREAD: std::ffi::c_int = 0;
         // SAFETY: pthread_main_np has no initialization requirements.
-        if unsafe { pthread_main_np() } == 0 {
+        if unsafe { pthread_main_np() } == NOT_THE_MAIN_THREAD {
             return Err(LoadError::WrongThread);
         }
         let resolved = path.canonicalize().map_err(|source| LoadError::Path {
@@ -104,20 +112,21 @@ impl LoadedCef {
             .map_err(|()| LoadError::BootstrapAlreadyClaimed)?;
         // SAFETY: the path is NUL-terminated and loading is serialized on main.
         // We deliberately never call unload_library, including on probe failure.
-        if unsafe { cef::load_library(Some(&*path.as_ptr().cast())) } != 1 {
-            return Err(LoadError::Framework(resolved));
-        }
-        Self::from_library(LibraryLoaded { _private: () })
+        CefBool::from(unsafe { cef::load_library(Some(&*path.as_ptr().cast())) })
+            .accepted()
+            .map_err(|Refused| LoadError::Framework(resolved))?;
+        Self::from_library(&LibraryLoaded { _private: () })
     }
 
-    fn from_library(library: LibraryLoaded) -> Result<Self, LoadError> {
+    fn from_library(library: &LibraryLoaded) -> Result<Self, LoadError> {
         Ok(Self {
-            version: crate::version::probe(&library)?,
+            version: crate::version::probe(library)?,
             _thread: PhantomData,
         })
     }
 
-    pub fn version(&self) -> &CefVersion {
+    #[must_use]
+    pub const fn version(&self) -> &CefVersion {
         &self.version
     }
 }
@@ -131,7 +140,7 @@ pub enum ProcessDispatch {
 /// Browser process ownership, before initialization.
 #[must_use]
 pub struct BrowserCef {
-    loaded: LoadedCef,
+    pub(crate) loaded: LoadedCef,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,7 +151,7 @@ pub enum LogSeverity {
     Error,
 }
 impl LogSeverity {
-    pub(crate) fn native(self) -> cef::LogSeverity {
+    pub(crate) const fn native(self) -> cef::LogSeverity {
         match self {
             Self::Verbose => cef::LogSeverity::VERBOSE,
             Self::Info => cef::LogSeverity::INFO,
@@ -165,11 +174,14 @@ pub struct DebugPort(u16);
 #[derive(Debug, thiserror::Error)]
 #[error("remote debugging port must be 0 (disabled) or 1024..=65535")]
 pub struct InvalidDebuggingPort;
+/// The `remote_debugging_port` setting that leaves remote debugging off.
+const NO_DEBUGGING_PORT: u16 = 0;
+
 impl TryFrom<u16> for DebuggingPort {
     type Error = InvalidDebuggingPort;
     fn try_from(port: u16) -> Result<Self, Self::Error> {
         match port {
-            0 => Ok(Self::Disabled),
+            NO_DEBUGGING_PORT => Ok(Self::Disabled),
             1024..=65535 => Ok(Self::Enabled(DebugPort(port))),
             _ => Err(InvalidDebuggingPort),
         }
@@ -187,10 +199,10 @@ impl std::str::FromStr for DebuggingPort {
 
 impl DebuggingPort {
     pub(crate) fn native(self) -> i32 {
-        match self {
-            Self::Disabled => 0,
-            Self::Enabled(port) => i32::from(port.0),
-        }
+        i32::from(match self {
+            Self::Disabled => NO_DEBUGGING_PORT,
+            Self::Enabled(port) => port.0,
+        })
     }
 }
 
@@ -198,16 +210,32 @@ pub struct InitOptions {
     pub log_severity: LogSeverity,
     pub remote_debugging_port: DebuggingPort,
     pub disable_gpu_compositing: bool,
+    /// Where Chromium keeps its profile and caches.
+    pub root_cache_path: std::path::PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
     #[error("CEF initialization failed")]
     Native,
-    #[error("CEF readiness task was rejected")]
-    Readiness,
+    #[error("CEF initialization failed; signal handlers: {0}")]
+    NativeAndSignalHandlers(#[source] std::io::Error),
+    #[error(transparent)]
+    Readiness(#[from] crate::ready::ReadinessError),
     #[error("CEF paths: {0}")]
     Paths(#[from] std::io::Error),
+    #[error("CEF cannot be given the path {}, which is not Unicode", .0.display())]
+    PathNotUnicode(std::path::PathBuf),
+    #[error("the process was started without a program name")]
+    NoProgramName,
+    #[error("program name: {0}")]
+    ProgramName(#[from] std::ffi::NulError),
+    #[error("message pump: {0}")]
+    Pump(#[source] jfn_platform_abi::PlatformError),
+    #[error("signal handlers: {0}")]
+    SignalHandlers(#[source] std::io::Error),
+    #[error("GPU adapter: {0}")]
+    GpuAdapter(#[from] jfn_gpu_paint::SurfaceLost),
 }
 
 /// One state machine governs native producer admission, overlay registration,
@@ -222,10 +250,18 @@ struct DispatchState {
     phase: SessionState,
     in_flight: usize,
 }
-pub(crate) struct Session {
+pub struct Session {
     dispatch_state: parking_lot::Mutex<DispatchState>,
-    idle: parking_lot::Condvar,
-    producers: parking_lot::Mutex<Vec<crossbeam_channel::Receiver<std::convert::Infallible>>>,
+    /// Notified when the last issued permit is returned.
+    idle: tokio::sync::Notify,
+    /// Each producer owns the receiving half; dropping it closes the sender
+    /// kept here.
+    producers:
+        parking_lot::Mutex<Vec<tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>>>,
+    /// The shared runtime. CEF's UI thread blocks on it, at the edge of
+    /// CEF's own loop, for the acknowledgement of a commit it issued.
+    pub(crate) rt: tokio::runtime::Handle,
+    pub(crate) readiness: parking_lot::Mutex<crate::ready::Readiness>,
 }
 /// Native work holds a count, never the lifecycle mutex. Synchronous callbacks
 /// and work on other threads can enter independently until revocation.
@@ -235,48 +271,41 @@ impl Drop for DispatchPermit<'_> {
         let mut state = self.0.dispatch_state.lock();
         state.in_flight -= 1;
         if state.in_flight == 0 {
-            self.0.idle.notify_all();
+            self.0.idle.notify_waiters();
         }
     }
 }
 impl Session {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(rt: &tokio::runtime::Handle) -> Self {
         Self {
             producers: parking_lot::Mutex::new(Vec::new()),
             dispatch_state: parking_lot::Mutex::new(DispatchState {
                 phase: SessionState::Active { overlay: false },
                 in_flight: 0,
             }),
-            idle: parking_lot::Condvar::new(),
+            idle: tokio::sync::Notify::new(),
+            rt: rt.clone(),
+            readiness: parking_lot::Mutex::new(crate::ready::Readiness::Pending(Vec::new())),
         }
+    }
+    /// Blocks the calling thread on `wait`: the interop edge of CEF's message
+    /// loop.
+    pub(crate) fn block_on<F: Future>(&self, wait: F) -> F::Output {
+        self.rt.block_on(wait)
     }
     pub(crate) fn track_producer(
         &self,
-        owner: crossbeam_channel::Receiver<std::convert::Infallible>,
+        owner: tokio::sync::mpsc::UnboundedSender<std::convert::Infallible>,
     ) {
         let mut producers = self.producers.lock();
-        producers.retain(|owner| {
-            !matches!(
-                owner.try_recv(),
-                Err(crossbeam_channel::TryRecvError::Disconnected)
-            )
-        });
+        producers.retain(|owner| !owner.is_closed());
         producers.push(owner);
     }
-    pub(crate) fn wait_for_producers(
-        &self,
-        deadline: std::time::Instant,
-    ) -> Result<(), crate::CloseDeliveryError> {
-        for owner in self.producers.lock().iter() {
-            match owner.recv_deadline(deadline) {
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    return Err(crate::CloseDeliveryError::Timeout("probe owner release"));
-                }
-                Ok(never) => match never {},
-            }
+    pub(crate) async fn wait_for_producers(&self) {
+        let producers = self.producers.lock().clone();
+        for owner in &producers {
+            owner.closed().await;
         }
-        Ok(())
     }
 
     pub(crate) fn register_overlay(&self) -> bool {
@@ -293,15 +322,21 @@ impl Session {
             return None;
         }
         state.in_flight += 1;
+        drop(state);
         Some(DispatchPermit(self))
     }
     pub(crate) fn dispatch<R>(&self, work: impl FnOnce() -> R) -> Option<R> {
         let _permit = self.acquire()?;
         Some(work())
     }
-    pub(crate) fn drain<E>(&self, close: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    /// Revokes admission, then awaits `close`. `close` is first polled here, so
+    /// it starts only after admission is revoked.
+    pub(crate) async fn drain<E>(
+        &self,
+        close: impl Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
         self.revoke();
-        close()?;
+        close.await?;
         self.dispatch_state.lock().phase = SessionState::Drained;
         Ok(())
     }
@@ -315,18 +350,19 @@ impl Session {
         };
     }
     /// Stop admission immediately, then wait for the permits already issued.
-    pub(crate) fn revoke_until(
-        &self,
-        deadline: std::time::Instant,
-    ) -> Result<(), crate::CloseDeliveryError> {
+    pub(crate) async fn stop_dispatch(&self) {
         self.revoke();
-        let mut state = self.dispatch_state.lock();
-        while state.in_flight != 0 {
-            if self.idle.wait_until(&mut state, deadline).timed_out() && state.in_flight != 0 {
-                return Err(crate::CloseDeliveryError::Timeout("producer dispatch"));
+        loop {
+            // Registered before the count is read, so a permit returned
+            // in between still wakes this wait.
+            let mut notified = std::pin::pin!(self.idle.notified());
+            notified.as_mut().enable();
+            let in_flight = self.dispatch_state.lock().in_flight;
+            if in_flight == 0 {
+                return;
             }
+            notified.await;
         }
-        Ok(())
     }
     pub(crate) fn is_active(&self) -> bool {
         matches!(
@@ -346,7 +382,9 @@ impl Session {
 #[error("CEF browser drain was not confirmed")]
 pub struct ShutdownError;
 
-/// Initialized CEF remains pinned on abandoned/failed shutdown. Its retained
+/// Initialized CEF remains pinned on abandoned/failed shutdown.
+///
+/// Its retained
 /// platform lease prevents backend cleanup. Application rollback calls shutdown
 /// explicitly; arbitrary Drop cannot safely pump and drain native browsers.
 #[must_use = "CEF requires explicit shutdown after confirmed browser drain"]
@@ -358,64 +396,75 @@ pub struct InitializedCef {
 }
 
 impl LoadedCef {
-    pub fn dispatch(self) -> ProcessDispatch {
-        let code = crate::ffi::jfn_cef_start(&self);
-        if code >= 0 {
-            ProcessDispatch::SubprocessExit(code)
-        } else {
-            ProcessDispatch::Browser(BrowserCef { loaded: self })
-        }
+    /// # Errors
+    /// Fails when the loaded CEF does not support this build's API version.
+    pub fn dispatch(self) -> Result<ProcessDispatch, LoadError> {
+        crate::ffi::jfn_cef_start(self)
     }
 }
 
-struct InitializationPin<T>(Option<T>);
-impl<T> Drop for InitializationPin<T> {
+struct InitializationPin(Option<jfn_platform_abi::PlatformLease>);
+impl Drop for InitializationPin {
     fn drop(&mut self) {
-        if let Some(value) = self.0.take() {
-            let _ = Box::leak(Box::new(value));
+        if let Some(lease) = self.0.take() {
+            lease.abandon();
         }
     }
 }
 
 impl BrowserCef {
-    pub fn version(&self) -> &CefVersion {
+    #[must_use]
+    pub const fn version(&self) -> &CefVersion {
         self.loaded.version()
     }
 
-    /// Borrows the platform, so failure leaves cleanup ownership with the caller.
-    ///
-    /// Native startup pins a platform lease before its first mutation. A reported
-    /// failure releases that lease after rollback; unwinding retains it until exit.
+    /// Borrows the platform, so on failure the caller still owns its cleanup. A
+    /// platform lease is held throughout; an unwind out of native startup keeps
+    /// it until exit.
+    /// # Errors
+    /// Fails when the CEF paths cannot be resolved, CEF initialization fails,
+    /// or CEF rejects the readiness task. A failure of one of CEF's callbacks
+    /// ends the app through `shutdown`.
     pub fn initialize(
         self,
         platform: &jfn_platform_abi::PlatformRuntime,
-        options: InitOptions,
+        gpu: &std::sync::Arc<jfn_gpu_paint::Surfaces>,
+        rt: &tokio::runtime::Handle,
+        shutdown: jfn_playback::Shutdown,
+        options: &InitOptions,
     ) -> Result<InitializedCef, InitError> {
-        // The guard pins platform dependencies if native startup unwinds before
-        // it can report whether initialization or rollback completed.
+        let session = std::sync::Arc::new(Session::new(rt));
+        // Keeps the lease if native startup unwinds.
         let mut pin = InitializationPin(Some(platform.lease()));
-        let result = crate::ffi::jfn_cef_initialize(&self.loaded, platform.platform(), &options);
+        let result = crate::ffi::jfn_cef_initialize(
+            &self.loaded,
+            platform,
+            gpu,
+            &session,
+            shutdown,
+            options,
+        );
         let lease = pin.0.take().ok_or(InitError::Native)?;
         result?;
         Ok(InitializedCef {
             _loaded: self.loaded,
             platform: lease,
             shutdown_complete: false,
-            session: std::sync::Arc::new(Session::new()),
+            session,
         })
     }
 }
 
 impl InitializedCef {
     /// Retains ownership on failure so the caller can retry browser drain.
-    pub fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
+    /// # Errors
+    /// Fails when the browser drain is not confirmed.
+    pub async fn try_shutdown(&mut self) -> Result<(), ShutdownError> {
         if self.shutdown_complete {
             return Ok(());
         }
-        self.session
-            .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(10))
-            .map_err(|_| ShutdownError)?;
-        crate::ready::stop();
+        self.session.stop_dispatch().await;
+        crate::ready::stop(&self.session);
         if !self.session.is_drained() {
             return Err(ShutdownError);
         }
@@ -439,11 +488,11 @@ impl InitializedCef {
 impl Drop for InitializedCef {
     fn drop(&mut self) {
         self.session.revoke();
-        crate::ready::stop();
+        crate::ready::stop(&self.session);
         if !self.shutdown_complete {
             // Native state may still reference the backend. Never falsely release
             // its dependency when normal shutdown was skipped or drain failed.
-            let _ = Box::leak(Box::new(self.platform.clone()));
+            self.platform.clone().abandon();
         }
     }
 }
@@ -452,7 +501,18 @@ impl Drop for InitializedCef {
 #[allow(clippy::unwrap_used)] // Test assertions and bounded synchronization.
 mod tests {
     use super::Session;
-    use std::sync::{Arc, mpsc::channel};
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+    use tokio::sync::oneshot::channel;
+
+    /// Multi-thread, as the process's shared runtime is.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
 
     #[test]
     fn debugging_port_obeys_cef_settings_range() {
@@ -467,43 +527,27 @@ mod tests {
 
     #[test]
     fn failed_close_revokes_dispatch_without_confirming_drain() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert_eq!(
-            session.drain(|| Err::<(), _>("close rejected")),
+            rt.block_on(session.drain(async { Err::<(), _>("close rejected") })),
             Err("close rejected")
         );
         assert!(!session.is_active());
         assert!(session.dispatch(|| ()).is_none());
         assert!(!session.is_drained());
-        assert_eq!(session.drain(|| Ok::<(), &str>(())), Ok(()));
+        assert_eq!(
+            rt.block_on(session.drain(async { Ok::<(), &str>(()) })),
+            Ok(())
+        );
         assert!(session.is_drained());
     }
 
     #[test]
-    fn native_initialization_unwind_pins_its_dependency() {
-        let dependency = Arc::new(());
-        let retained = Arc::clone(&dependency);
-        let result = std::panic::catch_unwind(move || {
-            let _guard = super::InitializationPin(Some(retained));
-            std::panic::resume_unwind(Box::new("injected native initialization panic"));
-        });
-        assert!(result.is_err());
-        assert_eq!(Arc::strong_count(&dependency), 2);
-    }
-
-    #[test]
-    fn reported_initialization_failure_releases_the_pin() {
-        let dependency = Arc::new(());
-        let mut guard = super::InitializationPin(Some(Arc::clone(&dependency)));
-        drop(guard.0.take());
-        drop(guard);
-        assert_eq!(Arc::strong_count(&dependency), 1);
-    }
-
-    #[test]
     fn native_dispatch_allows_reentry_and_other_threads_without_holding_a_lock() {
-        let session = Arc::new(Session::new());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         session.dispatch(|| {
             assert_eq!(session.dispatch(|| 7), Some(7));
             let other = Arc::clone(&session);
@@ -519,66 +563,69 @@ mod tests {
 
     #[test]
     fn unwinding_native_dispatch_releases_its_permit() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.dispatch(|| std::panic::resume_unwind(Box::new("injected")));
         }));
         assert!(result.is_err());
         assert_eq!(session.dispatch_state.lock().in_flight, 0);
-        assert!(session.revoke_until(std::time::Instant::now()).is_ok());
+        let stopped = pin!(session.stop_dispatch());
+        assert_eq!(
+            stopped.poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(())
+        );
     }
 
     #[test]
-    fn blocked_native_dispatch_has_a_bounded_revocation_wait() {
-        let session = Arc::new(Session::new());
+    fn blocked_native_dispatch_holds_the_revocation_wait_until_it_returns() {
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         assert!(session.register_overlay());
         let gate = session.acquire().unwrap();
-        let worker = Arc::clone(&session);
-        let result = std::thread::spawn(move || worker.revoke_until(std::time::Instant::now()))
-            .join()
-            .unwrap();
-        assert_eq!(
-            result,
-            Err(crate::CloseDeliveryError::Timeout("producer dispatch"))
-        );
+        let mut stopped = pin!(session.stop_dispatch());
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(stopped.as_mut().poll(&mut context), Poll::Pending);
         assert!(!session.is_active());
         drop(gate);
-        assert!(session.revoke_until(std::time::Instant::now()).is_ok());
+        assert_eq!(stopped.poll(&mut context), Poll::Ready(()));
     }
 
     #[test]
     fn producer_ownership_must_be_released_before_drain_confirmation() {
-        let session = Session::new();
-        let (owner, disconnected) = crossbeam_channel::unbounded();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
+        let (disconnected, owner) =
+            tokio::sync::mpsc::unbounded_channel::<std::convert::Infallible>();
         session.track_producer(disconnected);
         session.revoke();
-        assert_eq!(
-            session.wait_for_producers(std::time::Instant::now()),
-            Err(crate::CloseDeliveryError::Timeout("probe owner release"))
-        );
+        let mut released = pin!(session.wait_for_producers());
+        let mut context = Context::from_waker(Waker::noop());
+        assert_eq!(released.as_mut().poll(&mut context), Poll::Pending);
         drop(owner);
-        assert!(
-            session
-                .wait_for_producers(std::time::Instant::now())
-                .is_ok()
-        );
+        assert_eq!(released.poll(&mut context), Poll::Ready(()));
     }
 
     #[test]
     fn registration_is_exclusive_and_cannot_restart_a_closed_session() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         assert!(session.register_overlay());
         assert!(!session.register_overlay());
         session.revoke();
         assert!(!session.register_overlay());
-        assert!(session.drain(|| Ok::<_, ()>(())).is_ok());
+        assert!(
+            rt.block_on(session.drain(async { Ok::<_, ()>(()) }))
+                .is_ok()
+        );
         assert!(session.is_drained());
         assert!(!session.register_overlay());
     }
 
     #[test]
     fn rollback_without_an_overlay_requires_no_browser_drain() {
-        let session = Session::new();
+        let rt = runtime();
+        let session = Session::new(rt.handle());
         session.revoke();
         assert!(session.is_drained());
         let mut called = false;
@@ -588,23 +635,22 @@ mod tests {
 
     #[test]
     fn revocation_serializes_with_an_inflight_producer() {
-        let session = Arc::new(Session::new());
+        let rt = runtime();
+        let session = Arc::new(Session::new(rt.handle()));
         let dispatch = session.acquire().unwrap();
         let worker_session = Arc::clone(&session);
         let (started_tx, started_rx) = channel();
-        let (done_tx, done_rx) = channel();
-        let worker = std::thread::spawn(move || {
+        let (done_tx, mut done_rx) = channel();
+        let worker = rt.spawn(async move {
             started_tx.send(()).unwrap();
-            worker_session
-                .revoke_until(std::time::Instant::now() + std::time::Duration::from_secs(1))
-                .unwrap();
+            worker_session.stop_dispatch().await;
             done_tx.send(()).unwrap();
         });
-        started_rx.recv().unwrap();
+        rt.block_on(started_rx).unwrap();
         assert!(done_rx.try_recv().is_err());
         drop(dispatch);
-        done_rx.recv().unwrap();
-        worker.join().unwrap();
+        rt.block_on(&mut done_rx).unwrap();
+        rt.block_on(worker).unwrap();
         assert!(session.dispatch(|| ()).is_none());
     }
 }

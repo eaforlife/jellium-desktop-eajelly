@@ -21,7 +21,7 @@ Portable `.zip` builds are also attached to each release. Extract the complete a
 
 ### macOS
 
-Download `JelliumDesktop-<version>-macos-arm64.dmg` for Apple Silicon or `JelliumDesktop-<version>-macos-x86_64.dmg` for an Intel Mac. Open it and drag **Jellium Desktop - EAJelly** into Applications.
+Download `JelliumDesktop-<version>-macos-arm64.dmg` for Apple Silicon. Open it and drag **Jellium Desktop - EAJelly** into Applications.
 
 The builds are not Apple-notarized. If macOS quarantines the app, run:
 

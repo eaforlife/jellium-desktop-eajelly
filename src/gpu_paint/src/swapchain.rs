@@ -11,6 +11,8 @@
 //! [`crate::Surface`] uses, so two swapchains on the same window system are
 //! configured identically.
 
+use std::sync::Arc;
+
 use crate::FrameSize;
 use crate::context::{FORMAT, Surfaces};
 use crate::error::{Kind, SurfaceLost};
@@ -18,8 +20,8 @@ use crate::painter::{ConfigureSite, PresentPolicy, create_surface, pick_alpha_mo
 use crate::types::{Deferred, Presented, WindowTarget};
 
 /// A swapchain on one window, presented to by its caller.
-pub struct Swapchain<'ctx> {
-    ctx: &'ctx Surfaces,
+pub struct Swapchain {
+    ctx: Arc<Surfaces>,
     // 'static is a lie wgpu accepts via `create_surface_unsafe`; the caller
     // guarantees the window outlives this swapchain, exactly as for
     // `crate::Surface`.
@@ -28,9 +30,9 @@ pub struct Swapchain<'ctx> {
     configure_site: ConfigureSite,
 }
 
-impl<'ctx> Swapchain<'ctx> {
+impl Swapchain {
     pub(crate) fn new(
-        ctx: &'ctx Surfaces,
+        ctx: Arc<Surfaces>,
         target: WindowTarget,
         size: FrameSize,
     ) -> Result<Self, SurfaceLost> {
@@ -94,31 +96,35 @@ impl<'ctx> Swapchain<'ctx> {
         self.configure();
     }
 
-    pub fn format(&self) -> wgpu::TextureFormat {
+    pub const fn format(&self) -> wgpu::TextureFormat {
         self.config.format
     }
 
     /// One acquire attempt, with no gate held.
     ///
-    /// A stale swapchain is reconfigured and retried once where this thread may
-    /// configure, and anything still without a texture — under
-    /// [`ConfigureSite::Owner`] that includes every stale outcome — comes back
-    /// as [`Acquired::Deferred`] rather than as a second attempt against the
-    /// same configuration.
-    pub fn acquire(&mut self) -> Acquired<'ctx> {
-        use wgpu::CurrentSurfaceTexture::*;
+    /// Where this thread may configure, a stale swapchain is reconfigured and
+    /// the acquire retried once. An attempt that still has no texture returns
+    /// [`Acquired::Deferred`] instead of retrying against the same
+    /// configuration. Under [`ConfigureSite::Owner`] every stale outcome
+    /// returns `Deferred`.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the swapchain is not valid to acquire from.
+    pub fn acquire(&mut self) -> Result<Acquired, SurfaceLost> {
+        use wgpu::CurrentSurfaceTexture::{
+            Lost, Occluded, Outdated, Suboptimal, Success, Timeout, Validation,
+        };
         let mut reconfigured = false;
         loop {
             let texture = match self.surface.get_current_texture() {
-                Success(texture) => texture,
                 // The owner configures, and it is not this thread; its next
                 // resize rebuilds the swapchain.
                 Suboptimal(_) | Lost | Outdated if self.configure_site == ConfigureSite::Owner => {
-                    return Acquired::Deferred(Deferred::new());
+                    return Ok(Acquired::Deferred(Deferred::new(&self.ctx.refresh)));
                 }
                 // Usable, but the swapchain no longer matches the surface.
                 // Present it; the next acquire reconfigures.
-                Suboptimal(texture) => texture,
+                Success(texture) | Suboptimal(texture) => texture,
                 // Stale swapchain, typically a resize.
                 Lost | Outdated if !reconfigured => {
                     reconfigured = true;
@@ -126,21 +132,18 @@ impl<'ctx> Swapchain<'ctx> {
                     continue;
                 }
                 Lost | Outdated | Timeout | Occluded => {
-                    return Acquired::Deferred(Deferred::new());
+                    return Ok(Acquired::Deferred(Deferred::new(&self.ctx.refresh)));
                 }
-                Validation => {
-                    tracing::error!("gpu_paint: swapchain acquire failed validation");
-                    return Acquired::Deferred(Deferred::new());
-                }
+                Validation => return Err(Kind::Acquire("validation").into()),
             };
             let view = texture
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            return Acquired::Frame(Frame {
-                ctx: self.ctx,
+            return Ok(Acquired::Frame(Frame {
+                ctx: Arc::clone(&self.ctx),
                 texture,
                 view,
-            });
+            }));
         }
     }
 }
@@ -150,14 +153,15 @@ impl<'ctx> Swapchain<'ctx> {
 /// It has no `Drop` of its own: the only ways to consume it are
 /// [`Frame::present`] and [`Frame::supersede`].
 #[must_use = "a frame is presented or superseded, never dropped"]
-pub struct Frame<'ctx> {
-    ctx: &'ctx Surfaces,
+pub struct Frame {
+    ctx: Arc<Surfaces>,
     texture: wgpu::SurfaceTexture,
     view: wgpu::TextureView,
 }
 
-impl<'ctx> Frame<'ctx> {
-    pub fn view(&self) -> &wgpu::TextureView {
+impl Frame {
+    #[must_use]
+    pub const fn view(&self) -> &wgpu::TextureView {
         &self.view
     }
 
@@ -169,7 +173,7 @@ impl<'ctx> Frame<'ctx> {
     /// keep `configure` off a live submit, and the submit is done once `encode`
     /// returns.
     pub fn present(self, encode: impl FnOnce(&wgpu::TextureView)) -> Presented {
-        let Frame { ctx, texture, view } = self;
+        let Self { ctx, texture, view } = self;
         {
             let _gate = ctx.submit_gate.read();
             encode(&view);
@@ -182,9 +186,12 @@ impl<'ctx> Frame<'ctx> {
     /// Discharges this frame by acquiring the successor named here.
     ///
     /// The texture goes back to the swapchain first, so the successor is the
-    /// next one the compositor has to give — which, on a swapchain with none
-    /// this cycle, is the retry it owes instead.
-    pub fn supersede(self, successor: &mut Swapchain<'ctx>) -> Acquired<'ctx> {
+    /// next texture the compositor gives. A swapchain with no texture this
+    /// cycle returns [`Acquired::Deferred`], the retry it owes.
+    ///
+    /// # Errors
+    /// [`SurfaceLost`] when the swapchain is not valid to acquire from.
+    pub fn supersede(self, successor: &mut Swapchain) -> Result<Acquired, SurfaceLost> {
         drop(self);
         successor.acquire()
     }
@@ -194,7 +201,7 @@ impl<'ctx> Frame<'ctx> {
 /// swapchain owes the caller. Neither arm can be read as a frame that reached
 /// the screen.
 #[must_use = "each arm carries an obligation"]
-pub enum Acquired<'ctx> {
-    Frame(Frame<'ctx>),
+pub enum Acquired {
+    Frame(Frame),
     Deferred(Deferred),
 }

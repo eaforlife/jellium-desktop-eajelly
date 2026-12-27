@@ -6,14 +6,15 @@ use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::{self, JoinHandle};
 
-use calloop::generic::Generic;
-use calloop::{EventLoop, Interest, LoopSignal, Mode, PostAction};
-use crossbeam_channel::{Sender, bounded};
 use error_reporter::Report;
 use tempfile::TempDir;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Notify, oneshot};
 use wl_proxy::baseline::Baseline;
 use wl_proxy::object::{ConcreteObject, Object, ObjectCoreApi, ObjectRcUtils};
 use wl_proxy::protocols::fractional_scale_v1::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
@@ -38,7 +39,7 @@ use crate::runtime::WlRuntime;
 use crate::window_state::WindowSize;
 
 use super::socket::ProxySocket;
-use super::{FracScaleMgrH, NoopClient, log_send};
+use super::{FracScaleMgrH, NoopClient, Relay, RelayError};
 
 pub(super) struct MpvStartup {
     pub(super) display_name: CString,
@@ -46,8 +47,8 @@ pub(super) struct MpvStartup {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum MpvWorkerError {
-    #[error("mpv thread spawn failed")]
+pub enum MpvWorkerError {
+    #[error("mpv thread spawn: {0}")]
     Spawn(#[source] io::Error),
     #[error("mpv thread panicked")]
     Panicked,
@@ -55,21 +56,19 @@ pub(super) enum MpvWorkerError {
     StartupUnpublished,
     #[error("S_mpv build: {0}")]
     Build(String),
-    #[error("S_mpv socket")]
+    #[error("S_mpv socket: {0}")]
     Socket(#[source] io::Error),
-    #[error("display name has NUL")]
+    #[error("display name: {0}")]
     DisplayName(#[source] NulError),
-    #[error("S_mpv ping")]
-    Ping(#[source] io::Error),
-    #[error("S_mpv event loop")]
-    EventLoop(#[source] calloop::Error),
-    #[error("S_mpv {name} source")]
+    #[error("S_mpv event loop: {0}")]
+    EventLoop(#[source] io::Error),
+    #[error("S_mpv {name} source: {source}")]
     Source {
         name: &'static str,
         #[source]
-        source: calloop::Error,
+        source: io::Error,
     },
-    #[error("S_mpv accept")]
+    #[error("S_mpv accept: {0}")]
     Accept(#[source] io::Error),
     #[error("S_mpv add client: {0}")]
     AddClient(String),
@@ -77,6 +76,8 @@ pub(super) enum MpvWorkerError {
     BeforePoll(String),
     #[error("S_mpv dispatch: {0}")]
     Dispatch(String),
+    #[error(transparent)]
+    Relay(#[from] RelayError),
 }
 
 /// `StateError` is not `Send`, so it crosses the thread boundary as its report.
@@ -86,29 +87,43 @@ fn render(e: StateError) -> String {
 
 pub(super) struct MpvWorker {
     thread: Option<JoinHandle<Result<(), MpvWorkerError>>>,
+    ended: oneshot::Receiver<()>,
 }
 
 impl MpvWorker {
-    pub(super) fn spawn(
+    pub(super) async fn spawn(
         rt: &'static WlRuntime,
         bridge: OwnedFd,
     ) -> Result<(Self, MpvStartup), MpvWorkerError> {
-        let (tx, rx) = bounded::<MpvStartup>(1);
+        let (tx, rx) = oneshot::channel::<MpvStartup>();
+        let (running, ended) = oneshot::channel::<()>();
         let thread = thread::Builder::new()
             .name("proxy-mpv".into())
-            .spawn(move || run_mpv_state(rt, &tx, bridge))
+            .spawn(move || {
+                let _running = running;
+                run_mpv_state(rt, tx, bridge)
+            })
             .map_err(MpvWorkerError::Spawn)?;
         let mut worker = Self {
             thread: Some(thread),
+            ended,
         };
         // A closed channel means the worker returned early; its result says why.
-        match rx.recv() {
+        match rx.await {
             Ok(startup) => Ok((worker, startup)),
             Err(_) => Err(worker
                 .join()
                 .err()
                 .unwrap_or(MpvWorkerError::StartupUnpublished)),
         }
+    }
+
+    pub(super) async fn ended(&mut self) -> Result<(), MpvWorkerError> {
+        if self.thread.is_none() {
+            return std::future::pending().await;
+        }
+        let _ = (&mut self.ended).await;
+        self.join()
     }
 
     pub(super) fn join(&mut self) -> Result<(), MpvWorkerError> {
@@ -135,13 +150,15 @@ struct MpvConfigurator {
 }
 
 impl MpvConfigurator {
-    fn configure(&self, size: WindowSize, serial: u32, states: &[u8]) {
-        if let Err(e) = self.toplevel.try_send_configure(size.w(), size.h(), states) {
-            tracing::error!(target: "MpvProxy", "synth toplevel configure: {}", Report::new(&e));
-        }
-        if let Err(e) = self.xdg_surface.try_send_configure(serial) {
-            tracing::error!(target: "MpvProxy", "synth xdg_surface configure: {}", Report::new(&e));
-        }
+    fn configure(&self, relay: &Relay, size: WindowSize, serial: u32, states: &[u8]) {
+        relay.sent(
+            "synth toplevel configure",
+            self.toplevel.try_send_configure(size.w(), size.h(), states),
+        );
+        relay.sent(
+            "synth xdg_surface configure",
+            self.xdg_surface.try_send_configure(serial),
+        );
     }
 }
 
@@ -153,7 +170,7 @@ impl MpvShell {
         }
     }
 
-    fn next_serial(&mut self) -> u32 {
+    const fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
     }
@@ -163,6 +180,7 @@ impl MpvShell {
 struct MpvCtx {
     rt: &'static WlRuntime,
     shell: Rc<RefCell<MpvShell>>,
+    relay: Relay,
 }
 
 impl MpvCtx {
@@ -170,6 +188,7 @@ impl MpvCtx {
         Self {
             rt,
             shell: Rc::new(RefCell::new(MpvShell::new())),
+            relay: Relay::default(),
         }
     }
 
@@ -180,7 +199,7 @@ impl MpvCtx {
 
 fn run_mpv_state(
     rt: &'static WlRuntime,
-    tx: &Sender<MpvStartup>,
+    tx: oneshot::Sender<MpvStartup>,
     bridge: OwnedFd,
 ) -> Result<(), MpvWorkerError> {
     let state = State::builder(Baseline::ALL_OF_THEM)
@@ -197,45 +216,35 @@ fn run_mpv_state(
     } = socket;
     let ctx = MpvCtx::new(rt);
 
-    let (wake, wake_source) = calloop::ping::make_ping().map_err(MpvWorkerError::Ping)?;
-    let mut event_loop = EventLoop::<MpvLoop>::try_new().map_err(MpvWorkerError::EventLoop)?;
-    let handle = event_loop.handle();
-    handle
-        .insert_source(wake_source, |(), (), _: &mut MpvLoop| {})
-        .map_err(|e| MpvWorkerError::Source {
-            name: "wake",
-            source: e.error,
-        })?;
-    let poll_source = Generic::new(state.poll_fd().clone(), Interest::READ, Mode::Level);
-    handle
-        .insert_source(poll_source, |_, _, mpv: &mut MpvLoop| {
-            let dispatched = mpv.dispatch_available();
-            mpv.stop_on_failure(dispatched);
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| MpvWorkerError::Source {
-            name: "poll",
-            source: e.error,
-        })?;
-    let listener_source = Generic::new(listener, Interest::READ, Mode::Level);
-    handle
-        .insert_source(listener_source, |_, listener, mpv: &mut MpvLoop| {
-            let accepted = mpv.accept_clients(listener);
-            mpv.stop_on_failure(accepted);
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| MpvWorkerError::Source {
-            name: "listener",
-            source: e.error,
-        })?;
+    // The loop is this thread's alone: a private current-thread runtime whose
+    // only driver is fd readiness.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(MpvWorkerError::EventLoop)?;
+    // Declared after the runtime, so both registrations drop before it.
+    let (poll, listener) = {
+        let _context = runtime.enter();
+        // SAFETY: the registration holds a share of the epoll fd's `Rc`, so
+        // the fd stays open, and the same one, until the registration drops.
+        let poll =
+            unsafe { AsyncFd::register_with_interest(state.poll_fd().clone(), Interest::READABLE) }
+                .map_err(|e| MpvWorkerError::Source {
+                    name: "poll",
+                    source: e.into(),
+                })?;
+        // SAFETY: the registration owns the listener, so its fd stays open,
+        // and the same one, until the registration drops.
+        let listener = unsafe { AsyncFd::register_with_interest(listener, Interest::READABLE) }
+            .map_err(|e| MpvWorkerError::Source {
+                name: "listener",
+                source: e.into(),
+            })?;
+        (poll, listener)
+    };
 
-    *rt.proxy().mpv_wake.lock() = Some(wake);
-    struct WakeGuard(&'static WlRuntime);
-    impl Drop for WakeGuard {
-        fn drop(&mut self) {
-            self.0.proxy().mpv_wake.lock().take();
-        }
-    }
+    let wake = Arc::new(Notify::new());
+    *rt.proxy().mpv_wake.lock() = Some(Arc::clone(&wake));
     let _wake_guard = WakeGuard(rt);
 
     let startup = MpvStartup {
@@ -249,15 +258,10 @@ fn run_mpv_state(
         state,
         ctx,
         seen_gen: 0,
-        signal: event_loop.get_signal(),
+        stopped: false,
         failure: None,
     };
-    // `run` calls its callback only after a dispatch, so settle once here or a
-    // size published before the loop started would wait for the first event.
-    mpv.settle();
-    event_loop
-        .run(None, &mut mpv, MpvLoop::settle)
-        .map_err(MpvWorkerError::EventLoop)?;
+    runtime.block_on(mpv.run(&wake, &poll, &listener))?;
     mpv.failure.map_or(Ok(()), Err)
 }
 
@@ -265,33 +269,72 @@ struct MpvLoop {
     state: Rc<State>,
     ctx: MpvCtx,
     seen_gen: u32,
-    signal: LoopSignal,
-    /// calloop logs and drops what a source callback returns, so the failure
-    /// that stopped the loop is carried out of `run` here.
+    /// Set once the loop must end; it ends after the settle that follows.
+    stopped: bool,
+    /// The first failure that stopped the loop. The turn it happened in still
+    /// settles, so it is carried out of `run` here instead of returned in place.
     failure: Option<MpvWorkerError>,
 }
 
 impl MpvLoop {
+    /// Runs until the state is destroyed or a turn fails. `Err` is a failed
+    /// wait; a failed turn is left in [`Self::failure`].
+    async fn run(
+        &mut self,
+        wake: &Notify,
+        poll: &AsyncFd<Rc<OwnedFd>>,
+        listener: &AsyncFd<UnixListener>,
+    ) -> Result<(), MpvWorkerError> {
+        // Settle before the first wait too, or a size published before the
+        // loop started would wait for the first event.
+        self.settle();
+        while !self.stopped {
+            tokio::select! {
+                () = wake.notified() => {}
+                ready = poll.readable() => {
+                    let mut ready = ready.map_err(MpvWorkerError::EventLoop)?;
+                    let dispatched = self.dispatch_available();
+                    // Readiness stays set until a dispatch finds nothing to
+                    // do, so work left behind is dispatched on the next turn.
+                    if matches!(dispatched, Ok(false)) {
+                        ready.clear_ready();
+                    }
+                    self.stop_on_failure(dispatched.map(drop));
+                }
+                ready = listener.readable() => {
+                    let mut ready = ready.map_err(MpvWorkerError::EventLoop)?;
+                    let accepted = self.accept_clients(listener.get_ref());
+                    // `Ok` means `accept` reported `WouldBlock`.
+                    if accepted.is_ok() {
+                        ready.clear_ready();
+                    }
+                    self.stop_on_failure(accepted);
+                }
+            }
+            self.settle();
+        }
+        Ok(())
+    }
+
     fn stop_on_failure(&mut self, result: Result<(), MpvWorkerError>) {
         if let Err(e) = result {
             self.failure.get_or_insert(e);
-            self.signal.stop();
+            self.stopped = true;
         }
     }
 
     fn settle(&mut self) {
-        // Reconcile before every sleep, not only after dispatch: a size raised
-        // before the wake was published delivers no ping, so servicing it here is
-        // the only thing that keeps it from sleeping out an otherwise-idle
-        // connection's infinite timeout.
+        // A size raised before the wake was published is never notified.
         apply_window_size_mpv(&self.ctx, &mut self.seen_gen);
+        let relayed = self.ctx.relay.intact().map_err(MpvWorkerError::from);
+        self.stop_on_failure(relayed);
         let prepared = self
             .state
             .before_poll()
             .map_err(|e| MpvWorkerError::BeforePoll(render(e)));
         self.stop_on_failure(prepared);
         if !self.state.is_not_destroyed() {
-            self.signal.stop();
+            self.stopped = true;
         }
     }
 
@@ -315,10 +358,10 @@ impl MpvLoop {
         }
     }
 
-    fn dispatch_available(&self) -> Result<(), MpvWorkerError> {
+    /// Whether the dispatch did any work.
+    fn dispatch_available(&self) -> Result<bool, MpvWorkerError> {
         self.state
             .dispatch_available()
-            .map(drop)
             .map_err(|e| MpvWorkerError::Dispatch(render(e)))
     }
 }
@@ -340,12 +383,15 @@ const LOCKED_STATES: [u8; size_of::<u32>()] = XdgToplevelState::MAXIMIZED.0.to_n
 
 fn emit_mpv_configure(ctx: &MpvCtx, size: WindowSize) -> bool {
     let emit = ctx.with_shell(|sh| {
-        let cfg = sh.configurator.clone()?;
+        let cfg = sh
+            .configurator
+            .clone()
+            .filter(|cfg| cfg.toplevel.client().is_some() && cfg.xdg_surface.client().is_some())?;
         Some((cfg, sh.next_serial()))
     });
     match emit {
         Some((cfg, serial)) => {
-            cfg.configure(size, serial, &LOCKED_STATES);
+            cfg.configure(&ctx.relay, size, serial, &LOCKED_STATES);
             true
         }
         None => false,
@@ -356,13 +402,13 @@ struct MpvDisplayH {
     ctx: MpvCtx,
 }
 impl WlDisplayHandler for MpvDisplayH {
-    fn handle_get_registry(&mut self, slf: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
+    fn handle_get_registry(&mut self, receiver: &Rc<WlDisplay>, registry: &Rc<WlRegistry>) {
         registry.set_handler(MpvRegistryH {
             ctx: self.ctx.clone(),
         });
-        log_send(
+        self.ctx.relay.sent(
             "wl_display.get_registry",
-            slf.try_send_get_registry(registry),
+            receiver.try_send_get_registry(registry),
         );
     }
 }
@@ -371,7 +417,7 @@ struct MpvRegistryH {
     ctx: MpvCtx,
 }
 impl WlRegistryHandler for MpvRegistryH {
-    fn handle_bind(&mut self, slf: &Rc<WlRegistry>, name: u32, id: Rc<dyn Object>) {
+    fn handle_bind(&mut self, receiver: &Rc<WlRegistry>, name: u32, id: Rc<dyn Object>) {
         match id.interface() {
             XdgWmBase::INTERFACE => {
                 id.downcast::<XdgWmBase>().set_handler(MpvWmBaseH {
@@ -380,54 +426,69 @@ impl WlRegistryHandler for MpvRegistryH {
             }
             WpFractionalScaleManagerV1::INTERFACE => {
                 id.downcast::<WpFractionalScaleManagerV1>()
-                    .set_handler(FracScaleMgrH);
+                    .set_handler(FracScaleMgrH {
+                        relay: self.ctx.relay.clone(),
+                    });
             }
             WlSeat::INTERFACE => {
                 id.downcast::<WlSeat>().set_handler(BlockSeatH);
             }
             WpViewporter::INTERFACE => {
-                id.downcast::<WpViewporter>().set_handler(ClientViewporterH);
+                id.downcast::<WpViewporter>()
+                    .set_handler(ClientViewporterH {
+                        relay: self.ctx.relay.clone(),
+                    });
             }
             _ => {}
         }
-        log_send("wl_registry.bind", slf.try_send_bind(name, id));
+        self.ctx
+            .relay
+            .sent("wl_registry.bind", receiver.try_send_bind(name, id));
     }
 }
 
-struct ClientViewporterH;
+struct ClientViewporterH {
+    relay: Relay,
+}
 impl WpViewporterHandler for ClientViewporterH {
     fn handle_get_viewport(
         &mut self,
-        slf: &Rc<WpViewporter>,
+        receiver: &Rc<WpViewporter>,
         id: &Rc<WpViewport>,
         surface: &Rc<WlSurface>,
     ) {
-        id.set_handler(ClientViewportH);
-        log_send(
+        id.set_handler(ClientViewportH {
+            relay: self.relay.clone(),
+        });
+        self.relay.sent(
             "wp_viewporter.get_viewport",
-            slf.try_send_get_viewport(id, surface),
+            receiver.try_send_get_viewport(id, surface),
         );
     }
 }
 
-struct ClientViewportH;
+/// The `wp_viewport.set_destination` arguments that unset the destination.
+const UNSET_DESTINATION: (i32, i32) = (-1, -1);
+
+struct ClientViewportH {
+    relay: Relay,
+}
 impl WpViewportHandler for ClientViewportH {
-    fn handle_set_destination(&mut self, slf: &Rc<WpViewport>, width: i32, height: i32) {
+    fn handle_set_destination(&mut self, receiver: &Rc<WpViewport>, width: i32, height: i32) {
         // Virtualizing mpv's shell means it can size a viewport before it has a
         // real geometry, emitting a transient set_destination(0,0) — an instant
         // protocol error that would kill the shared connection. Drop non-positive
-        // destinations (the unset form is -1,-1); mpv re-sizes once it has
+        // destinations; mpv re-sizes once it has
         // geometry from our synthesized configure.
-        let unset = width == -1 && height == -1;
-        if !unset && (width <= 0 || height <= 0) {
+        if (width, height) != UNSET_DESTINATION && (width <= 0 || height <= 0) {
             return;
         }
         // Forward mpv's own destination rect unchanged: mpv is pinned to our
         // window size by the locked-state configure and letterboxes internally,
         // so overriding this rect with the window size stretches the video.
-        log_send(
+        self.relay.sent(
             "wp_viewport.set_destination",
-            slf.try_send_set_destination(width, height),
+            receiver.try_send_set_destination(width, height),
         );
     }
 }
@@ -455,12 +516,14 @@ impl XdgWmBaseHandler for MpvWmBaseH {
         id: &Rc<XdgSurface>,
         surface: &Rc<WlSurface>,
     ) {
-        if let Some(sid) = surface.server_id() {
-            self.ctx
+        match surface.server_id() {
+            Some(sid) => self
+                .ctx
                 .rt
                 .proxy()
                 .mpv_video_surface_id
-                .store(sid, Ordering::Release);
+                .store(sid, Ordering::Release),
+            None => self.ctx.relay.fail(RelayError::UnnumberedSurface),
         }
         tracing::info!(
             target: "MpvProxy",
@@ -480,7 +543,7 @@ struct MpvSurfaceH {
     ctx: MpvCtx,
 }
 impl XdgSurfaceHandler for MpvSurfaceH {
-    fn handle_get_toplevel(&mut self, slf: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
+    fn handle_get_toplevel(&mut self, receiver: &Rc<XdgSurface>, id: &Rc<XdgToplevel>) {
         id.set_forward_to_server(false);
         id.set_handler(MpvToplevelH {
             ctx: self.ctx.clone(),
@@ -488,7 +551,7 @@ impl XdgSurfaceHandler for MpvSurfaceH {
         self.ctx.with_shell(|sh| {
             sh.configurator = Some(MpvConfigurator {
                 toplevel: id.clone(),
-                xdg_surface: slf.clone(),
+                xdg_surface: receiver.clone(),
             });
         });
         // Configure now if the window size is already known (mpv connected after
@@ -501,7 +564,7 @@ impl XdgSurfaceHandler for MpvSurfaceH {
 }
 
 /// mpv blocks waiting for a configure in reply to its state-change request (e.g.
-/// unset_maximized from VOCTRL_SET_UNFS_WINDOW_SIZE). We never honor the request
+/// `unset_maximized` from `VOCTRL_SET_UNFS_WINDOW_SIZE`). We never honor the request
 /// — the host owns geometry — but must answer it, or mpv stalls on the dropped
 /// message.
 fn reassert_mpv_state(ctx: &MpvCtx) {
@@ -525,5 +588,14 @@ impl XdgToplevelHandler for MpvToplevelH {
     }
     fn handle_unset_fullscreen(&mut self, _slf: &Rc<XdgToplevel>) {
         reassert_mpv_state(&self.ctx);
+    }
+}
+
+/// Clears the published mpv wake handle when the mpv state loop exits.
+struct WakeGuard(&'static WlRuntime);
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.0.proxy().mpv_wake.lock().take();
     }
 }

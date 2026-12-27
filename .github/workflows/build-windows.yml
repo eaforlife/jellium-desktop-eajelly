@@ -14,6 +14,22 @@ permissions:
   contents: write
 
 jobs:
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Publish release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## $version" '/^## / { if (found) exit; found = ($0 == heading); next } found && NF { print }' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
   build:
     strategy:
       fail-fast: false
@@ -79,6 +95,7 @@ jobs:
             ${{ matrix.pkg_prefix }}-meson
             ${{ matrix.pkg_prefix }}-pkgconf
             ${{ matrix.pkg_prefix }}-ffmpeg
+            ${{ matrix.pkg_prefix }}-curl
             ${{ matrix.pkg_prefix }}-libplacebo
             ${{ matrix.pkg_prefix }}-libass
             ${{ matrix.pkg_prefix }}-vulkan-headers
@@ -111,16 +128,19 @@ jobs:
           )
           $msysBin = "C:\msys64\${{ matrix.msystem }}".ToLowerInvariant() + "\bin"
           $candidates += $msysBin
-          $clangDir = $candidates |
-            Where-Object { Test-Path (Join-Path $_ "libclang.dll") } |
-            Select-Object -First 1
-
+          function Test-Libclang([string]$directory) {
+            $library = [IntPtr]::Zero
+            if (![Runtime.InteropServices.NativeLibrary]::TryLoad((Join-Path $directory "libclang.dll"), [ref]$library)) {
+              return $false
+            }
+            [Runtime.InteropServices.NativeLibrary]::Free($library)
+            return $true
+          }
+          $clangDir = $candidates | Where-Object { Test-Libclang $_ } | Select-Object -First 1
           if (-not $clangDir) {
             choco install llvm -y --no-progress
             $clangDir = Join-Path $env:ProgramFiles "LLVM\bin"
-          }
-          if (-not (Test-Path (Join-Path $clangDir "libclang.dll"))) {
-            throw "libclang.dll was not found after LLVM setup"
+            if (!(Test-Libclang $clangDir)) { throw "Native LLVM libclang.dll could not be loaded" }
           }
 
           "LIBCLANG_PATH=$clangDir" >> $env:GITHUB_ENV
@@ -158,6 +178,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (cargo xtask version).Trim()
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and "v$version" -ne $env:GITHUB_REF_NAME) { throw "Installer version differs from tag" }
           $iscc = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
@@ -183,7 +204,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
           files: |
             dist/JelliumDesktop-*.zip
             dist/JelliumDesktop-*-setup.exe

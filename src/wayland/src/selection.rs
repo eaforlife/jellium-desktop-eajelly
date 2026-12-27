@@ -1,26 +1,23 @@
-//! Both selections on the app's own seat, served by the input thread.
-//!
-//! The process holds one Wayland connection for its own display and opens
-//! none for the clipboard: the seat's `wl_data_device` carries the clipboard,
-//! and its `zwp_primary_selection_device_v1` the primary selection where the
-//! compositor advertises the manager.
+//! The clipboard and primary selections, served by the input thread on the
+//! app's own Wayland connection.
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
-use calloop::generic::Generic;
-use calloop::ping::{Ping, PingSource};
-use calloop::{Interest, Mode, PostAction, Readiness};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use parking_lot::Mutex;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use smithay_client_toolkit::data_device_manager::data_offer::{
-    DataOfferHandler, DragOffer, SelectionOffer,
+    DataOfferError, DataOfferHandler, DragOffer,
 };
 use smithay_client_toolkit::data_device_manager::data_source::{
     CopyPasteSource, DataSourceHandler,
@@ -41,9 +38,24 @@ use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 
-use jfn_platform_abi::OnText;
+use jfn_platform_abi::{OnText, PlatformError};
 
 use crate::input::State;
+use crate::wl_state::{InitError, advertised};
+
+#[derive(Debug, thiserror::Error)]
+pub enum SelectionError {
+    #[error("the compositor advertises no manager for the {0:?} selection")]
+    NoManager(Kind),
+    #[error("clipboard receive: {0}")]
+    Receive(#[from] DataOfferError),
+    #[error("pipe: {0}")]
+    Pipe(#[from] std::io::Error),
+    #[error("the selection offered as text is not UTF-8: {0}")]
+    NotUtf8(#[from] std::str::Utf8Error),
+    #[error("the input thread no longer serves selections")]
+    Closed,
+}
 
 /// The mime types the source offers, in the order a read prefers them.
 const TEXT_MIMES: [&str; 5] = [
@@ -62,7 +74,7 @@ const DATA_CONTROL_GLOBALS: [&str; 2] = [
 ];
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
+pub enum Kind {
     Clipboard,
     Primary,
 }
@@ -74,58 +86,51 @@ enum Job {
 
 /// The seat's `wl_data_device` and, where the compositor advertises the
 /// manager, its `zwp_primary_selection_device_v1`.
-pub(crate) struct Selections {
+pub struct Selections {
     jobs: Mutex<VecDeque<Job>>,
-    ping: Mutex<Option<Ping>>,
-    source: Mutex<Option<PingSource>>,
+    /// Holds one permit while jobs wait, so a wake sent before the input
+    /// thread's loop is listening is not lost.
+    wake: Notify,
     primary_available: AtomicBool,
     data_control: AtomicBool,
-    /// Set by [`Selections::cleanup`]; a read queued afterwards resolves with
-    /// no text rather than waiting for a thread that is gone.
     closed: AtomicBool,
 }
 
 impl Selections {
-    pub(crate) fn new() -> Selections {
-        let (ping, source) = match calloop::ping::make_ping() {
-            Ok(pair) => (Some(pair.0), Some(pair.1)),
-            Err(e) => {
-                tracing::error!(target: "Main", "selection: ping: {e}");
-                (None, None)
-            }
-        };
-        Selections {
+    pub(crate) fn new() -> Self {
+        Self {
             jobs: Mutex::new(VecDeque::new()),
-            ping: Mutex::new(ping),
-            source: Mutex::new(source),
+            wake: Notify::new(),
             primary_available: AtomicBool::new(false),
             data_control: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
     }
 
-    /// Taken once by the input thread, which serves the queue from its loop.
-    pub(crate) fn take_source(&self) -> Option<PingSource> {
-        self.source.lock().take()
+    /// Resolves once jobs have been queued. Awaited by the input thread,
+    /// which serves the queue from its loop.
+    pub(crate) async fn woken(&self) {
+        self.wake.notified().await;
     }
 
     /// Queued to the input thread; `on_done` fires there, with `None` for a
-    /// selection that holds no text and for a receive that failed.
-    pub(crate) fn read_text_async(&self, kind: Kind, on_done: OnText) {
-        let queued = self.queue(Job::Read { kind, on_done });
-        if let Some(Job::Read { on_done, .. }) = queued {
-            on_done(None);
-        }
+    /// selection that holds no text.
+    pub(crate) fn read_text_async(
+        &self,
+        kind: Kind,
+        on_done: OnText,
+    ) -> Result<(), SelectionError> {
+        self.queue(Job::Read { kind, on_done })
     }
 
     /// Queued to the input thread, which offers
     /// `text/plain;charset=utf-8`, `text/plain`, `UTF8_STRING`, `STRING` and
     /// `TEXT`, citing the seat's last input serial.
-    pub(crate) fn write_text(&self, kind: Kind, text: &str) {
-        drop(self.queue(Job::Write {
+    pub(crate) fn write_text(&self, kind: Kind, text: &str) -> Result<(), SelectionError> {
+        self.queue(Job::Write {
             kind,
             text: text.to_owned(),
-        }));
+        })
     }
 
     /// Whether the compositor advertised
@@ -151,19 +156,13 @@ impl Selections {
         }
     }
 
-    /// Queues `job` and wakes the input thread. Returns the job back when
-    /// there is no thread to serve it.
-    fn queue(&self, job: Job) -> Option<Job> {
+    fn queue(&self, job: Job) -> Result<(), SelectionError> {
         if self.closed.load(Ordering::Acquire) {
-            return Some(job);
+            return Err(SelectionError::Closed);
         }
-        let ping = self.ping.lock().clone();
-        let Some(ping) = ping else {
-            return Some(job);
-        };
         self.jobs.lock().push_back(job);
-        ping.ping();
-        None
+        self.wake.notify_one();
+        Ok(())
     }
 
     fn take_jobs(&self) -> Vec<Job> {
@@ -181,7 +180,7 @@ impl Selections {
 
 /// The input thread's half: the devices, the sources this client owns, and the
 /// reads still draining their pipes.
-pub(crate) struct SelectionState {
+pub struct SelectionState {
     manager: Option<DataDeviceManagerState>,
     device: Option<DataDevice>,
     primary_manager: Option<PrimarySelectionManagerState>,
@@ -198,6 +197,7 @@ pub(crate) struct SelectionState {
 
 struct Read_ {
     token: u64,
+    pipe: AsyncFd<OwnedFd>,
     on_done: Option<OnText>,
     buffer: Vec<u8>,
 }
@@ -205,8 +205,16 @@ struct Read_ {
 /// One selection value still draining into a requestor's pipe.
 struct Write_ {
     token: u64,
+    pipe: AsyncFd<OwnedFd>,
     data: Vec<u8>,
     written: usize,
+}
+
+/// The pipe the input thread's loop found ready, by its token.
+#[derive(Clone, Copy)]
+pub enum PipeReady {
+    Read(u64),
+    Write(u64),
 }
 
 impl SelectionState {
@@ -217,24 +225,26 @@ impl SelectionState {
         globals: &GlobalList,
         qh: &QueueHandle<State>,
         seat: &WlSeat,
-    ) -> SelectionState {
+    ) -> Result<Self, InitError> {
         selections.note_globals(globals);
-        let manager = DataDeviceManagerState::bind(globals, qh)
-            .inspect_err(
-                |e| tracing::info!(target: "Main", "selection: wl_data_device_manager: {e}"),
-            )
-            .ok();
+        let manager = advertised(
+            DataDeviceManagerState::bind(globals, qh),
+            "wl_data_device_manager",
+        )?;
         let device = manager
             .as_ref()
             .map(|manager| manager.get_data_device(qh, seat));
-        let primary_manager = PrimarySelectionManagerState::bind(globals, qh).ok();
+        let primary_manager = advertised(
+            PrimarySelectionManagerState::bind(globals, qh),
+            "zwp_primary_selection_device_manager_v1",
+        )?;
         selections
             .primary_available
             .store(primary_manager.is_some(), Ordering::Release);
         let primary_device = primary_manager
             .as_ref()
             .map(|manager| manager.get_selection_device(qh, seat));
-        SelectionState {
+        Ok(Self {
             manager,
             device,
             primary_manager,
@@ -247,7 +257,7 @@ impl SelectionState {
             next_read: 0,
             writes: Vec::new(),
             next_write: 0,
-        }
+        })
     }
 
     fn offered(&self, source: &WlDataSource) -> Option<&str> {
@@ -259,20 +269,57 @@ impl SelectionState {
         let owned = self.primary_source.as_ref()?;
         (owned.inner() == source).then_some(self.primary_text.as_str())
     }
+
+    /// Resolves with an open pipe that is ready for I/O; pending while there is
+    /// none.
+    pub(crate) async fn pipe_ready(&self) -> PipeReady {
+        std::future::poll_fn(|cx| {
+            for read in &self.reads {
+                if read.pipe.poll_read_ready(cx).is_ready() {
+                    return Poll::Ready(PipeReady::Read(read.token));
+                }
+            }
+            for write in &self.writes {
+                if write.pipe.poll_write_ready(cx).is_ready() {
+                    return Poll::Ready(PipeReady::Write(write.token));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 impl State {
-    /// Serves every job the other threads queued. Runs on the input thread.
-    pub(crate) fn serve_selections(&mut self, qh: &QueueHandle<State>) {
-        for job in self.rt.selections().take_jobs() {
-            match job {
-                Job::Read { kind, on_done } => self.start_read(kind, on_done),
-                Job::Write { kind, text } => self.take_selection(qh, kind, &text),
-            }
+    /// Serves the pipe [`SelectionState::pipe_ready`] reported. Runs on the
+    /// input thread.
+    pub(crate) fn serve_pipe(&mut self, ready: PipeReady) -> Result<(), SelectionError> {
+        match ready {
+            PipeReady::Read(token) => self.read_ready(token),
+            PipeReady::Write(token) => self.write_ready(token),
         }
     }
 
-    fn take_selection(&mut self, qh: &QueueHandle<State>, kind: Kind, text: &str) {
+    /// Serves every job the other threads queued. Runs on the input thread.
+    pub(crate) fn serve_selections(
+        &mut self,
+        qh: &QueueHandle<Self>,
+    ) -> Result<(), SelectionError> {
+        for job in self.rt.selections().take_jobs() {
+            match job {
+                Job::Read { kind, on_done } => self.start_read(kind, on_done)?,
+                Job::Write { kind, text } => self.take_selection(qh, kind, &text)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn take_selection(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        kind: Kind,
+        text: &str,
+    ) -> Result<(), SelectionError> {
         let serial = self.rt.seat().last_input_serial();
         match kind {
             Kind::Clipboard => {
@@ -280,11 +327,11 @@ impl State {
                     self.selection.manager.as_ref(),
                     self.selection.device.as_ref(),
                 ) else {
-                    return;
+                    return Err(SelectionError::NoManager(kind));
                 };
                 let source = manager.create_copy_paste_source(qh, TEXT_MIMES);
                 source.set_selection(device, serial);
-                self.selection.clipboard_text = text.to_owned();
+                text.clone_into(&mut self.selection.clipboard_text);
                 self.selection.clipboard_source = Some(source);
             }
             Kind::Primary => {
@@ -292,24 +339,30 @@ impl State {
                     self.selection.primary_manager.as_ref(),
                     self.selection.primary_device.as_ref(),
                 ) else {
-                    return;
+                    return Err(SelectionError::NoManager(kind));
                 };
                 let source = manager.create_selection_source(qh, TEXT_MIMES);
                 source.set_selection(device, serial);
-                self.selection.primary_text = text.to_owned();
+                text.clone_into(&mut self.selection.primary_text);
                 self.selection.primary_source = Some(source);
             }
         }
+        Ok(())
     }
 
-    fn start_read(&mut self, kind: Kind, on_done: OnText) {
+    fn start_read(&mut self, kind: Kind, on_done: OnText) -> Result<(), SelectionError> {
         let pipe = match kind {
             Kind::Clipboard => self
                 .selection
                 .device
                 .as_ref()
                 .and_then(|device| device.data().selection_offer())
-                .and_then(|offer| receive_clipboard(&offer)),
+                .and_then(|offer| {
+                    let mime = offer.with_mime_types(preferred_mime)?;
+                    Some(offer.receive(mime))
+                })
+                .transpose()?
+                .map(OwnedFd::from),
             Kind::Primary => self
                 .selection
                 .primary_device
@@ -317,160 +370,117 @@ impl State {
                 .and_then(|device| device.data().selection_offer())
                 .and_then(|offer| {
                     let mime = offer.with_mime_types(preferred_mime)?;
-                    offer.receive(mime).ok()
+                    Some(offer.receive(mime))
                 })
+                .transpose()?
                 .map(OwnedFd::from),
         };
         let Some(fd) = pipe else {
             on_done(None);
-            return;
+            return Ok(());
         };
-        if fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).is_err() {
-            on_done(None);
-            return;
-        }
-        let Some(handle) = self.loop_handle.clone() else {
-            on_done(None);
-            return;
-        };
+        fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
+        // SAFETY: the registration owns the pipe's read end, so the fd stays
+        // open, and the same one, until the registration drops.
+        let pipe = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+            .map_err(std::io::Error::from)?;
         let token = self.selection.next_read;
         self.selection.next_read += 1;
-        let inserted = handle.insert_source(
-            Generic::new(fd, Interest::READ, Mode::Level),
-            move |readiness, fd, state: &mut State| {
-                Ok(state.read_ready(token, readiness, fd.as_fd()))
-            },
-        );
-        if let Err(e) = inserted {
-            tracing::warn!(target: "Main", "selection: read source: {e}");
-            on_done(None);
-            return;
-        }
         self.selection.reads.push(Read_ {
             token,
+            pipe,
             on_done: Some(on_done),
             buffer: Vec::new(),
         });
+        Ok(())
     }
 
-    fn read_ready(&mut self, token: u64, readiness: Readiness, fd: BorrowedFd<'_>) -> PostAction {
+    /// Reads what the pipe holds. The read resolves once the offering client
+    /// closed its end; a pipe merely drained stays open, its readiness cleared
+    /// until more arrives.
+    fn read_ready(&mut self, token: u64) -> Result<(), SelectionError> {
         let Some(index) = self
             .selection
             .reads
             .iter()
             .position(|read| read.token == token)
         else {
-            return PostAction::Remove;
+            return Ok(());
         };
-        let mut done = readiness.error;
-        if readiness.readable {
-            let mut chunk = [0u8; 4096];
-            let mut file = std::mem::ManuallyDrop::new(unsafe {
-                <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                )
-            });
-            loop {
-                match file.read(&mut chunk) {
-                    Ok(0) => {
-                        done = true;
-                        break;
-                    }
-                    Ok(n) => self.selection.reads[index]
-                        .buffer
-                        .extend_from_slice(&chunk[..n]),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        done = true;
-                        break;
-                    }
-                }
+        let read = &mut self.selection.reads[index];
+        let mut chunk = [0u8; 4096];
+        let mut file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_fd(read.pipe.get_ref().as_raw_fd())
+        });
+        let done = loop {
+            match read
+                .pipe
+                .try_io(Interest::READABLE, |_| file.read(&mut chunk))
+            {
+                Ok(0) => break true,
+                Ok(n) => read.buffer.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
             }
+        };
+        if done {
+            return resolve(self.selection.reads.remove(index));
         }
-        if !done {
-            return PostAction::Continue;
-        }
-        let read = self.selection.reads.remove(index);
-        resolve(read);
-        PostAction::Remove
+        Ok(())
     }
 
-    /// Queues `text` for the requestor's pipe and serves it from the event
-    /// loop; the input thread never blocks on a requestor that is not reading,
-    /// and a paste of this process's own selection drains its own pipe.
-    fn serve_text(&mut self, text: &str, pipe: WritePipe) {
+    fn serve_text(&mut self, text: &str, pipe: WritePipe) -> Result<(), SelectionError> {
         let fd = OwnedFd::from(pipe);
-        if fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).is_err() {
-            return;
-        }
-        let Some(handle) = self.loop_handle.clone() else {
-            return;
-        };
+        fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(std::io::Error::from)?;
+        // SAFETY: the registration owns the pipe's write end, so the fd stays
+        // open until the registration drops.
+        let pipe = unsafe { AsyncFd::register_with_interest(fd, Interest::WRITABLE) }
+            .map_err(std::io::Error::from)?;
         let token = self.selection.next_write;
         self.selection.next_write += 1;
-        let inserted = handle.insert_source(
-            Generic::new(fd, Interest::WRITE, Mode::Level),
-            move |readiness, fd, state: &mut State| {
-                Ok(state.write_ready(token, readiness, fd.as_fd()))
-            },
-        );
-        if let Err(e) = inserted {
-            tracing::warn!(target: "Main", "selection: write source: {e}");
-            return;
-        }
         self.selection.writes.push(Write_ {
             token,
+            pipe,
             data: text.as_bytes().to_vec(),
             written: 0,
         });
+        Ok(())
     }
 
-    /// Writes what the pipe will take. The source goes away once the value is
-    /// delivered, the requestor is gone, or the write failed, and closing it is
-    /// the end-of-value the requestor reads.
-    fn write_ready(&mut self, token: u64, readiness: Readiness, fd: BorrowedFd<'_>) -> PostAction {
+    /// Writes what the pipe will take. The pipe goes away once the value is
+    /// delivered or the requestor is gone. Closing it is how the requestor reads
+    /// the end of the value.
+    fn write_ready(&mut self, token: u64) -> Result<(), SelectionError> {
         let Some(index) = self
             .selection
             .writes
             .iter()
             .position(|write| write.token == token)
         else {
-            return PostAction::Remove;
+            return Ok(());
         };
-        let mut done = readiness.error;
-        if readiness.writable {
-            let mut file = std::mem::ManuallyDrop::new(unsafe {
-                <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                )
-            });
-            loop {
-                let write = &mut self.selection.writes[index];
-                let Some(rest) = write.data.get(write.written..).filter(|r| !r.is_empty()) else {
-                    done = true;
-                    break;
-                };
-                match file.write(rest) {
-                    Ok(0) => {
-                        done = true;
-                        break;
-                    }
-                    Ok(n) => write.written += n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        done = true;
-                        break;
-                    }
-                }
+        let write = &mut self.selection.writes[index];
+        let mut file = std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_fd(write.pipe.get_ref().as_raw_fd())
+        });
+        let done = loop {
+            let Some(rest) = write.data.get(write.written..).filter(|r| !r.is_empty()) else {
+                break true;
+            };
+            match write.pipe.try_io(Interest::WRITABLE, |_| file.write(rest)) {
+                Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero).into()),
+                Ok(n) => write.written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => break true,
+                Err(e) => return Err(e.into()),
             }
+        };
+        if done {
+            drop(self.selection.writes.remove(index));
         }
-        if !done {
-            return PostAction::Continue;
-        }
-        drop(self.selection.writes.remove(index));
-        PostAction::Remove
+        Ok(())
     }
 
     /// Resolves every read still draining a pipe, for a thread that is
@@ -484,19 +494,19 @@ impl State {
     }
 }
 
-fn resolve(mut read: Read_) {
+fn resolve(mut read: Read_) -> Result<(), SelectionError> {
     let Some(on_done) = read.on_done.take() else {
-        return;
+        return Ok(());
     };
     match std::str::from_utf8(&read.buffer) {
-        Ok("") | Err(_) => on_done(None),
+        Ok("") => on_done(None),
         Ok(text) => on_done(Some(text)),
+        Err(e) => {
+            on_done(None);
+            return Err(e.into());
+        }
     }
-}
-
-fn receive_clipboard(offer: &SelectionOffer) -> Option<OwnedFd> {
-    let mime = offer.with_mime_types(preferred_mime)?;
-    offer.receive(mime).ok().map(OwnedFd::from)
+    Ok(())
 }
 
 /// The first offered mime type this client understands, in preference order.
@@ -569,7 +579,9 @@ impl DataSourceHandler for State {
         let Some(text) = self.selection.offered(source).map(str::to_owned) else {
             return;
         };
-        self.serve_text(&text, fd);
+        if let Err(e) = self.serve_text(&text, fd) {
+            tracing::error!("clipboard: {e}");
+        }
     }
 
     fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
@@ -615,7 +627,9 @@ impl PrimarySelectionSourceHandler for State {
         let Some(text) = self.selection.primary_offered(source).map(str::to_owned) else {
             return;
         };
-        self.serve_text(&text, pipe);
+        if let Err(e) = self.serve_text(&text, pipe) {
+            tracing::error!("clipboard: {e}");
+        }
     }
 
     fn cancelled(
@@ -633,16 +647,22 @@ impl PrimarySelectionSourceHandler for State {
 
 /// The primary selection the platform hands out, `Some` only where the
 /// manager is advertised.
-pub(crate) struct WlPrimary {
+pub struct WlPrimary {
     pub(crate) rt: &'static crate::runtime::WlRuntime,
 }
 
 impl jfn_platform_abi::PrimarySelection for WlPrimary {
-    fn read_text_async(&self, on_done: OnText) {
-        self.rt.selections().read_text_async(Kind::Primary, on_done);
+    fn read_text_async(&self, on_done: OnText) -> Result<(), PlatformError> {
+        self.rt
+            .selections()
+            .read_text_async(Kind::Primary, on_done)
+            .map_err(|e| PlatformError::new("primary selection read", e))
     }
 
-    fn write_text(&self, text: &str) {
-        self.rt.selections().write_text(Kind::Primary, text);
+    fn write_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.rt
+            .selections()
+            .write_text(Kind::Primary, text)
+            .map_err(|e| PlatformError::new("primary selection write", e))
     }
 }
